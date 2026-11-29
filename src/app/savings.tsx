@@ -15,6 +15,7 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
+import { saveLocalData } from '../utils/firebaseSync';
 import { getCombinedIncomeForMonth } from '../utils/incomeSyncHelper';
 
 export type SavingsCategoryType = 'Insurance' | 'DPS' | 'Loan EMI' | 'Others';
@@ -59,54 +60,13 @@ interface SavingsPlanItem {
   startFiscalYear: number;
   startMonthIndex: number;
   durationMonths: number;
-  isStoppedOrMatured?: boolean;
-  stoppedFromAbs?: number | null;
-  stopNote?: string;
+  isFailed?: boolean;
+  failedFromAbs?: number | null;
+  failReason?: string;
 }
 
 const SAVINGS_ITEMS_KEY = '@mybudget_savings_plans_v1';
 const SAVINGS_MONTH_KEY_PREFIX = '@mybudget_savings_monthly_v1_';
-
-const fallbackMemStore: Record<string, string> =
-  (globalThis as any).__mybudgetSavingsMemStore || {};
-(globalThis as any).__mybudgetSavingsMemStore = fallbackMemStore;
-
-async function readSafe(key: string): Promise<string | null> {
-  try {
-    const raw = await AsyncStorage.getItem(key);
-    if (raw !== null && raw !== '') {
-      fallbackMemStore[key] = raw;
-      return raw;
-    }
-  } catch {
-    // ignore storage read error
-  }
-  return Object.prototype.hasOwnProperty.call(fallbackMemStore, key)
-    ? fallbackMemStore[key]
-    : null;
-}
-
-async function writeSafe(key: string, value: string): Promise<boolean> {
-  fallbackMemStore[key] = value;
-  try {
-    await AsyncStorage.setItem(key, value);
-    return true;
-  } catch {
-    try {
-      const keys = await AsyncStorage.getAllKeys();
-      const monthlyKeys = keys.filter((k) =>
-        k.startsWith(SAVINGS_MONTH_KEY_PREFIX)
-      );
-      if (monthlyKeys.length > 0) {
-        await AsyncStorage.multiRemove(monthlyKeys);
-      }
-      await AsyncStorage.setItem(key, value);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-}
 
 function safeToCents(val: unknown): number {
   if (typeof val === 'number') {
@@ -202,17 +162,17 @@ function formatAbsMonthLabel(absMonth: number): string {
   return `${mName.slice(0, 3)} ${calYear}`;
 }
 
-function getAccountStatus(item: SavingsPlanItem) {
+function getPlanLifecycleInfo(item: SavingsPlanItem) {
   const duration = Math.max(1, Math.floor(Number(item.durationMonths) || 1));
   const startAbs = item.startFiscalYear * 12 + item.startMonthIndex;
   const endAbsExclusive = startAbs + duration;
   const nowAbs = getNowFiscalAbs();
 
   const isStopped = Boolean(
-    item.isStoppedOrMatured && typeof item.stoppedFromAbs === 'number'
+    item.isFailed && typeof item.failedFromAbs === 'number'
   );
   const isMatured = !isStopped && nowAbs >= endAbsExclusive;
-  const isClosedOrMatured = isStopped || isMatured;
+  const isArchive = isStopped || isMatured;
 
   return {
     duration,
@@ -221,7 +181,7 @@ function getAccountStatus(item: SavingsPlanItem) {
     nowAbs,
     isStopped,
     isMatured,
-    isClosedOrMatured,
+    isArchive,
   };
 }
 
@@ -234,18 +194,20 @@ function getItemStateForMonth(
   isWithinMeyad: boolean;
   isStoppedAtTarget: boolean;
 } {
-  const { startAbs, endAbsExclusive, isStopped } = getAccountStatus(item);
+  const { startAbs, endAbsExclusive, isStopped } = getPlanLifecycleInfo(item);
+
   const targetAbs = targetFiscalYear * 12 + targetMonthIndex;
   const inScheduledDuration =
     targetAbs >= startAbs && targetAbs < endAbsExclusive;
 
   const stopCutoffAbs =
-    isStopped && typeof item.stoppedFromAbs === 'number'
-      ? item.stoppedFromAbs
+    isStopped && typeof item.failedFromAbs === 'number'
+      ? item.failedFromAbs
       : null;
 
   const isStoppedAtTarget =
     stopCutoffAbs !== null && targetAbs >= stopCutoffAbs;
+
   const isWithinMeyad = inScheduledDuration && !isStoppedAtTarget;
   const amtCents = safeToCents(item.amount);
 
@@ -256,36 +218,39 @@ function getItemStateForMonth(
   };
 }
 
-function computePlanSummary(item: SavingsPlanItem) {
+function computePlanProgress(item: SavingsPlanItem) {
   const { duration, startAbs, endAbsExclusive, nowAbs, isStopped } =
-    getAccountStatus(item);
+    getPlanLifecycleInfo(item);
   const unitCents = safeToCents(item.amount);
 
   const stopCutoffAbs =
-    isStopped && typeof item.stoppedFromAbs === 'number'
-      ? Math.max(startAbs, Math.min(endAbsExclusive, item.stoppedFromAbs))
+    isStopped && typeof item.failedFromAbs === 'number'
+      ? Math.max(startAbs, Math.min(endAbsExclusive, item.failedFromAbs))
       : null;
 
-  const effectivePaidEndExclusive = Math.min(
+  const effectiveNowEndExclusive = Math.min(
     endAbsExclusive,
     Math.max(startAbs, nowAbs + 1),
     stopCutoffAbs !== null ? stopCutoffAbs : endAbsExclusive
   );
 
-  const paidInstallments = Math.max(0, effectivePaidEndExclusive - startAbs);
-  const paidAmount = safeFromCents(paidInstallments * unitCents);
+  const paidMonths = Math.max(0, effectiveNowEndExclusive - startAbs);
+  const paidToDateCents = paidMonths * unitCents;
 
-  const remainingInstallments = isStopped
+  const remainingMonths = isStopped
     ? 0
     : Math.max(0, endAbsExclusive - Math.max(startAbs, nowAbs + 1));
-  const remainingAmount = safeFromCents(remainingInstallments * unitCents);
+
+  const remainingToPayCents = remainingMonths * unitCents;
+  const totalScheduledCents = duration * unitCents;
 
   return {
     duration,
-    paidInstallments,
-    remainingInstallments,
-    paidAmount,
-    remainingAmount,
+    paidMonths,
+    remainingMonths,
+    paidToDate: safeFromCents(paidToDateCents),
+    remainingToPay: safeFromCents(remainingToPayCents),
+    totalScheduled: safeFromCents(totalScheduledCents),
   };
 }
 
@@ -325,7 +290,6 @@ export default function SavingsScreen() {
   );
   const initialScrollDoneRef = useRef<boolean>(false);
   const snapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const latestPlansRef = useRef<SavingsPlanItem[]>([]);
   const [activeGridIndex, setActiveGridIndex] = useState<number>(0);
 
   const getInitialFiscalStartYear = () => {
@@ -337,8 +301,7 @@ export default function SavingsScreen() {
     getInitialFiscalStartYear
   );
   const [plans, setPlans] = useState<SavingsPlanItem[]>([]);
-  const [closedMaturedExpanded, setClosedMaturedExpanded] =
-    useState<boolean>(false);
+  const [archiveExpanded, setArchiveExpanded] = useState<boolean>(false);
   const [incomeNetByMonth, setIncomeNetByMonth] = useState<{
     [month: string]: number;
   }>(() => {
@@ -349,6 +312,7 @@ export default function SavingsScreen() {
     return obj;
   });
 
+  // Add Plan Modal State
   const [addModalVisible, setAddModalVisible] = useState<boolean>(false);
   const [selectedType, setSelectedType] =
     useState<SavingsCategoryType>('Insurance');
@@ -361,12 +325,14 @@ export default function SavingsScreen() {
     getCurrentFiscalMonthName()
   );
 
+  // Plan Details & Stop From Specific Month Modal State
   const [detailPlanId, setDetailPlanId] = useState<string | null>(null);
   const [selectedStopMonthAbs, setSelectedStopMonthAbs] = useState<number>(
     () => getNowFiscalAbs()
   );
-  const [stopNoteInput, setStopNoteInput] = useState<string>('');
+  const [failReasonInput, setFailReasonInput] = useState<string>('');
 
+  // Strict Delete Modal State
   const [deleteTargetPlan, setDeleteTargetPlan] =
     useState<SavingsPlanItem | null>(null);
   const [deleteCheckboxChecked, setDeleteCheckboxChecked] =
@@ -378,12 +344,12 @@ export default function SavingsScreen() {
   const isLoanEmiSelected = selectedType === 'Loan EMI';
 
   const activePlans = useMemo(
-    () => plans.filter((p) => !getAccountStatus(p).isClosedOrMatured),
+    () => plans.filter((p) => !getPlanLifecycleInfo(p).isArchive),
     [plans]
   );
 
-  const closedOrMaturedAccounts = useMemo(
-    () => plans.filter((p) => getAccountStatus(p).isClosedOrMatured),
+  const stoppedOrMaturedPlans = useMemo(
+    () => plans.filter((p) => getPlanLifecycleInfo(p).isArchive),
     [plans]
   );
 
@@ -394,14 +360,14 @@ export default function SavingsScreen() {
 
   useEffect(() => {
     if (!selectedDetailPlan) return;
-    const st = getAccountStatus(selectedDetailPlan);
-    setStopNoteInput(selectedDetailPlan.stopNote || '');
-    if (typeof selectedDetailPlan.stoppedFromAbs === 'number') {
-      setSelectedStopMonthAbs(selectedDetailPlan.stoppedFromAbs);
+    const info = getPlanLifecycleInfo(selectedDetailPlan);
+    setFailReasonInput(selectedDetailPlan.failReason || '');
+    if (typeof selectedDetailPlan.failedFromAbs === 'number') {
+      setSelectedStopMonthAbs(selectedDetailPlan.failedFromAbs);
     } else {
       const clampedNow = Math.max(
-        st.startAbs,
-        Math.min(st.endAbsExclusive - 1, st.nowAbs)
+        info.startAbs,
+        Math.min(info.endAbsExclusive - 1, info.nowAbs)
       );
       setSelectedStopMonthAbs(clampedNow);
     }
@@ -409,9 +375,9 @@ export default function SavingsScreen() {
 
   const stoppableMonthsList = useMemo(() => {
     if (!selectedDetailPlan) return [];
-    const st = getAccountStatus(selectedDetailPlan);
+    const info = getPlanLifecycleInfo(selectedDetailPlan);
     const list: { abs: number; label: string }[] = [];
-    for (let abs = st.startAbs; abs < st.endAbsExclusive; abs++) {
+    for (let abs = info.startAbs; abs < info.endAbsExclusive; abs++) {
       list.push({ abs, label: formatAbsMonthLabel(abs) });
     }
     return list;
@@ -420,38 +386,58 @@ export default function SavingsScreen() {
   const syncMonthlySavingsToBudget = useCallback(
     async (startYr: number, planList: SavingsPlanItem[]) => {
       try {
-        for (let mIdx = 0; mIdx < FISCAL_MONTHS.length; mIdx++) {
-          const month = FISCAL_MONTHS[mIdx];
-          const ym = getYearMonthForFiscalMonth(month, startYr);
-
-          let savingsOnlyCents = 0;
-          let loanEmiCents = 0;
-
-          for (const item of planList) {
-            const st = getItemStateForMonth(item, startYr, mIdx);
-            const activeCents = safeToCents(st.activeAmount);
-            if (item.type === 'Loan EMI') {
-              loanEmiCents += activeCents;
-            } else {
-              savingsOnlyCents += activeCents;
-            }
-          }
-
-          const totalCombinedCents = savingsOnlyCents + loanEmiCents;
-          const ok = await writeSafe(
-            `${SAVINGS_MONTH_KEY_PREFIX}${ym}`,
-            JSON.stringify({
-              yearMonth: ym,
-              totalSavings: safeFromCents(totalCombinedCents),
-              savingsOnly: safeFromCents(savingsOnlyCents),
-              loanEmiTotal: safeFromCents(loanEmiCents),
-              updatedAt: new Date().toISOString(),
-            })
+        const affectedFiscalYears = new Set<number>([startYr]);
+        planList.forEach((item) => {
+          const duration = Math.max(
+            1,
+            Math.floor(Number(item.durationMonths) || 1)
           );
-          if (!ok) break;
-        }
-      } catch {
-        // ignore monthly sync errors
+          const endFiscalYear = Math.floor(
+            (item.startFiscalYear * 12 + item.startMonthIndex + duration - 1) /
+              12
+          );
+          for (let yr = item.startFiscalYear; yr <= endFiscalYear; yr++) {
+            affectedFiscalYears.add(yr);
+          }
+        });
+
+        const tasks: Promise<void>[] = [];
+
+        affectedFiscalYears.forEach((yr) => {
+          for (let mIdx = 0; mIdx < FISCAL_MONTHS.length; mIdx++) {
+            const month = FISCAL_MONTHS[mIdx];
+            const ym = getYearMonthForFiscalMonth(month, yr);
+
+            let savingsOnlyCents = 0;
+            let loanEmiCents = 0;
+
+            for (const item of planList) {
+              const st = getItemStateForMonth(item, yr, mIdx);
+              const activeCents = safeToCents(st.activeAmount);
+              if (item.type === 'Loan EMI') {
+                loanEmiCents += activeCents;
+              } else {
+                savingsOnlyCents += activeCents;
+              }
+            }
+
+            const totalCombinedCents = savingsOnlyCents + loanEmiCents;
+
+            tasks.push(
+              saveLocalData(`${SAVINGS_MONTH_KEY_PREFIX}${ym}`, {
+                yearMonth: ym,
+                totalSavings: safeFromCents(totalCombinedCents),
+                savingsOnly: safeFromCents(savingsOnlyCents),
+                loanEmiTotal: safeFromCents(loanEmiCents),
+                updatedAt: new Date().toISOString(),
+              })
+            );
+          }
+        });
+
+        await Promise.all(tasks);
+      } catch (e) {
+        console.log('Failed to sync monthly savings to budget:', e);
       }
     },
     []
@@ -460,40 +446,27 @@ export default function SavingsScreen() {
   const loadSavingsData = useCallback(
     async (startYr: number) => {
       try {
-        const rawPlans = await readSafe(SAVINGS_ITEMS_KEY);
-        let validPlans: SavingsPlanItem[] = [];
-
-        if (rawPlans !== null && rawPlans !== '') {
-          const parsed = JSON.parse(rawPlans);
-          if (Array.isArray(parsed)) {
-            validPlans = parsed;
-          }
-        } else if (latestPlansRef.current.length > 0) {
-          validPlans = latestPlansRef.current;
-          await writeSafe(SAVINGS_ITEMS_KEY, JSON.stringify(validPlans));
-        }
-
-        latestPlansRef.current = validPlans;
+        const rawPlans = await AsyncStorage.getItem(SAVINGS_ITEMS_KEY);
+        const parsedPlans: SavingsPlanItem[] = rawPlans
+          ? (JSON.parse(rawPlans) as SavingsPlanItem[])
+          : [];
+        const validPlans = Array.isArray(parsedPlans) ? parsedPlans : [];
         setPlans(validPlans);
 
         const netMap: { [month: string]: number } = {};
         for (const month of FISCAL_MONTHS) {
           const { prevMonth, prevFiscalStartYear } =
             getPreviousMonthAndFiscalYear(month, startYr);
-          try {
-            netMap[month] = await getCombinedIncomeForMonth(
-              prevMonth,
-              prevFiscalStartYear
-            );
-          } catch {
-            netMap[month] = 0;
-          }
+          netMap[month] = await getCombinedIncomeForMonth(
+            prevMonth,
+            prevFiscalStartYear
+          );
         }
         setIncomeNetByMonth(netMap);
 
         await syncMonthlySavingsToBudget(startYr, validPlans);
-      } catch {
-        // ignore load errors
+      } catch (e) {
+        console.log('Failed to load savings page:', e);
       }
     },
     [syncMonthlySavingsToBudget]
@@ -586,7 +559,7 @@ export default function SavingsScreen() {
     };
   }, []);
 
-  const handleAddSavingsPlan = () => {
+  const handleAddSavingsPlan = async () => {
     const cleanName = itemName.trim();
     const cleanCompany = companyNameInput.trim();
     const cleanPolicy = policyNoInput.trim();
@@ -608,92 +581,79 @@ export default function SavingsScreen() {
       return;
     }
 
-    const sIdx = Math.max(0, FISCAL_MONTHS.indexOf(startMonthName));
-    const newPlan: SavingsPlanItem = {
-      id: `sav-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      type: selectedType,
-      name: cleanName,
-      companyName: cleanCompany || undefined,
-      policyNo: cleanPolicy || undefined,
-      amount: safeFromCents(amtCents),
-      startFiscalYear: fiscalStartYear,
-      startMonthIndex: sIdx,
-      durationMonths: meyad,
-      isStoppedOrMatured: false,
-      stoppedFromAbs: null,
-    };
+    try {
+      const sIdx = Math.max(0, FISCAL_MONTHS.indexOf(startMonthName));
+      const newPlan: SavingsPlanItem = {
+        id: `sav-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        type: selectedType,
+        name: cleanName,
+        companyName: cleanCompany || undefined,
+        policyNo: cleanPolicy || undefined,
+        amount: safeFromCents(amtCents),
+        startFiscalYear: fiscalStartYear,
+        startMonthIndex: sIdx,
+        durationMonths: meyad,
+        isFailed: false,
+        failedFromAbs: null,
+      };
 
-    const baseList =
-      latestPlansRef.current.length > 0 ? latestPlansRef.current : plans;
-    const nextPlans = [...baseList, newPlan];
-
-    latestPlansRef.current = nextPlans;
-    setPlans(nextPlans);
-    setItemName('');
-    setCompanyNameInput('');
-    setPolicyNoInput('');
-    setAmountInput('');
-    setMeyadMonthsInput('12');
-    setAddModalVisible(false);
-
-    void (async () => {
-      await writeSafe(SAVINGS_ITEMS_KEY, JSON.stringify(nextPlans));
+      const nextPlans = [...plans, newPlan];
+      setPlans(nextPlans);
+      await saveLocalData(SAVINGS_ITEMS_KEY, nextPlans);
       await syncMonthlySavingsToBudget(fiscalStartYear, nextPlans);
-    })();
+
+      setItemName('');
+      setCompanyNameInput('');
+      setPolicyNoInput('');
+      setAmountInput('');
+      setMeyadMonthsInput('12');
+      setAddModalVisible(false);
+    } catch (e) {
+      console.log('Failed to save new savings plan:', e);
+      Alert.alert('ত্রুটি', 'সেভিংস প্ল্যান সেভ করা যায়নি।');
+    }
   };
 
-  const handleStopAccountFromMonth = (plan: SavingsPlanItem) => {
-    const st = getAccountStatus(plan);
+  const handleStopPlanNow = async (plan: SavingsPlanItem) => {
+    const info = getPlanLifecycleInfo(plan);
     const clampedStopAbs = Math.max(
-      st.startAbs,
-      Math.min(st.endAbsExclusive - 1, selectedStopMonthAbs)
+      info.startAbs,
+      Math.min(info.endAbsExclusive - 1, selectedStopMonthAbs)
     );
     const stopLabel = formatAbsMonthLabel(clampedStopAbs);
 
-    const baseList =
-      latestPlansRef.current.length > 0 ? latestPlansRef.current : plans;
-    const nextPlans = baseList.map((p) => {
+    const nextPlans = plans.map((p) => {
       if (p.id !== plan.id) return p;
       return {
         ...p,
-        isStoppedOrMatured: true,
-        stoppedFromAbs: clampedStopAbs,
-        stopNote: stopNoteInput.trim() || `${stopLabel} থেকে বন্ধ`,
+        isFailed: true,
+        failedFromAbs: clampedStopAbs,
+        failReason: failReasonInput.trim() || `${stopLabel} থেকে বন্ধ`,
       };
     });
 
-    latestPlansRef.current = nextPlans;
     setPlans(nextPlans);
     setDetailPlanId(null);
-    setClosedMaturedExpanded(true);
-
-    void (async () => {
-      await writeSafe(SAVINGS_ITEMS_KEY, JSON.stringify(nextPlans));
-      await syncMonthlySavingsToBudget(fiscalStartYear, nextPlans);
-    })();
+    setArchiveExpanded(true);
+    await saveLocalData(SAVINGS_ITEMS_KEY, nextPlans);
+    await syncMonthlySavingsToBudget(fiscalStartYear, nextPlans);
   };
 
-  const handleReopenAccount = (plan: SavingsPlanItem) => {
-    const baseList =
-      latestPlansRef.current.length > 0 ? latestPlansRef.current : plans;
-    const nextPlans = baseList.map((p) => {
+  const handleResumePlan = async (plan: SavingsPlanItem) => {
+    const nextPlans = plans.map((p) => {
       if (p.id !== plan.id) return p;
       return {
         ...p,
-        isStoppedOrMatured: false,
-        stoppedFromAbs: null,
-        stopNote: undefined,
+        isFailed: false,
+        failedFromAbs: null,
+        failReason: undefined,
       };
     });
 
-    latestPlansRef.current = nextPlans;
     setPlans(nextPlans);
     setDetailPlanId(null);
-
-    void (async () => {
-      await writeSafe(SAVINGS_ITEMS_KEY, JSON.stringify(nextPlans));
-      await syncMonthlySavingsToBudget(fiscalStartYear, nextPlans);
-    })();
+    await saveLocalData(SAVINGS_ITEMS_KEY, nextPlans);
+    await syncMonthlySavingsToBudget(fiscalStartYear, nextPlans);
   };
 
   const openStrictDeleteModal = (plan: SavingsPlanItem) => {
@@ -713,23 +673,20 @@ export default function SavingsScreen() {
     );
   }, [deleteTargetPlan, deleteCheckboxChecked, deleteConfirmTypedText]);
 
-  const handleConfirmStrictDelete = () => {
+  const handleConfirmStrictDelete = async () => {
     if (!deleteTargetPlan || !isDeleteConditionMet) return;
-    const targetId = deleteTargetPlan.id;
-    const baseList =
-      latestPlansRef.current.length > 0 ? latestPlansRef.current : plans;
-    const remaining = baseList.filter((p) => p.id !== targetId);
-
-    latestPlansRef.current = remaining;
-    setPlans(remaining);
-    setDeleteTargetPlan(null);
-    setDeleteCheckboxChecked(false);
-    setDeleteConfirmTypedText('');
-
-    void (async () => {
-      await writeSafe(SAVINGS_ITEMS_KEY, JSON.stringify(remaining));
+    try {
+      const remaining = plans.filter((p) => p.id !== deleteTargetPlan.id);
+      setPlans(remaining);
+      await saveLocalData(SAVINGS_ITEMS_KEY, remaining);
       await syncMonthlySavingsToBudget(fiscalStartYear, remaining);
-    })();
+      setDeleteTargetPlan(null);
+      setDeleteCheckboxChecked(false);
+      setDeleteConfirmTypedText('');
+    } catch (e) {
+      console.log('Failed to delete savings plan:', e);
+      Alert.alert('ত্রুটি', 'ডিলিট করা যায়নি।');
+    }
   };
 
   const monthlySummary = useMemo(() => {
@@ -777,11 +734,11 @@ export default function SavingsScreen() {
     const isLoan = plan.type === 'Loan EMI';
     return FISCAL_MONTHS.map((month, mIdx) => {
       const st = getItemStateForMonth(plan, fiscalStartYear, mIdx);
-      const cellTag = st.isStoppedAtTarget
+      const statusLabel = st.isStoppedAtTarget
         ? 'Stopped'
         : st.isWithinMeyad
           ? `${plan.durationMonths}m`
-          : 'Matured';
+          : 'Ended';
 
       return (
         <View
@@ -789,7 +746,7 @@ export default function SavingsScreen() {
           style={[
             styles.cell,
             { width: monthColWidth },
-            st.isStoppedAtTarget && styles.stoppedCellBg,
+            st.isStoppedAtTarget && styles.failedCellBg,
             !st.isStoppedAtTarget &&
               st.isWithinMeyad &&
               (isLoan ? styles.activeLoanCellBg : styles.activeSavingsCellBg),
@@ -803,7 +760,8 @@ export default function SavingsScreen() {
               !st.isStoppedAtTarget &&
                 isLoan &&
                 st.isWithinMeyad && { color: '#9A3412' },
-              !st.isStoppedAtTarget && !st.isWithinMeyad && { color: '#94A3B8' },
+              !st.isStoppedAtTarget &&
+                !st.isWithinMeyad && { color: '#94A3B8' },
             ]}
           >
             {st.activeAmount > 0 ? formatMoney(st.activeAmount) : '0.00'}
@@ -818,15 +776,15 @@ export default function SavingsScreen() {
                   : { color: '#64748B' },
             ]}
           >
-            {cellTag}
+            {statusLabel}
           </Text>
         </View>
       );
     });
   };
 
-  const detailSummary = useMemo(
-    () => (selectedDetailPlan ? computePlanSummary(selectedDetailPlan) : null),
+  const detailProgress = useMemo(
+    () => (selectedDetailPlan ? computePlanProgress(selectedDetailPlan) : null),
     [selectedDetailPlan]
   );
 
@@ -967,13 +925,13 @@ export default function SavingsScreen() {
             {activePlans.length === 0 ? (
               <View style={[styles.emptyFixedBox, { width: descColWidth }]}>
                 <Text style={styles.emptyFixedText}>
-                  কোনো সক্রিয় অ্যাকাউন্ট নেই। উপরে + Add দিয়ে যোগ করুন।
+                  কোনো সক্রিয় সেভিংস বা Loan EMI নেই। উপরে + Add দিয়ে যোগ করুন।
                 </Text>
               </View>
             ) : (
               activePlans.map((plan) => {
                 const isLoan = plan.type === 'Loan EMI';
-                const sum = computePlanSummary(plan);
+                const prog = computePlanProgress(plan);
 
                 return (
                   <TouchableOpacity
@@ -997,11 +955,11 @@ export default function SavingsScreen() {
                         {plan.name}
                       </Text>
                       <Text style={styles.descMeta} numberOfLines={1}>
-                        কিস্তি: {sum.paidInstallments}/{sum.duration} • জমা:{' '}
-                        {formatMoney(sum.paidAmount)}
+                        কিস্তি: {prog.paidMonths}/{prog.duration}
                       </Text>
                       <Text style={styles.descMeta} numberOfLines={1}>
-                        বাকি: {formatMoney(sum.remainingAmount)}
+                        জমা: {formatMoney(prog.paidToDate)} • বাকি:{' '}
+                        {formatMoney(prog.remainingToPay)}
                       </Text>
                     </View>
 
@@ -1172,59 +1130,57 @@ export default function SavingsScreen() {
           </View>
         </View>
 
-        <View style={styles.closedSectionWrap}>
+        {/* রেসপন্সিভ বন্ধ ও ম্যাচিউর্ড তালিকা (১ম কার্ড লেআউট ছাড়া) */}
+        <View style={styles.responsiveArchiveWrap}>
           <TouchableOpacity
-            style={styles.closedSectionHeader}
-            onPress={() => setClosedMaturedExpanded((prev) => !prev)}
-            accessibilityLabel="বন্ধ ও ম্যাচিউর্ড অ্যাকাউন্ট Expand করুন"
+            style={styles.responsiveArchiveHeader}
+            onPress={() => setArchiveExpanded((prev) => !prev)}
+            accessibilityLabel="বন্ধ ও ম্যাচিউর্ড সেভিংস দেখুন"
           >
-            <Text style={styles.closedSectionTitle}>
-              বন্ধ ও ম্যাচিউর্ড অ্যাকাউন্ট ({closedOrMaturedAccounts.length})
+            <Text style={styles.responsiveArchiveTitle}>
+              বন্ধ ও ম্যাচিউর্ড তালিকা ({stoppedOrMaturedPlans.length})
             </Text>
             <Ionicons
-              name={closedMaturedExpanded ? 'chevron-up' : 'chevron-down'}
+              name={archiveExpanded ? 'chevron-up' : 'chevron-down'}
               size={18}
-              color="#0F172A"
+              color="#1E293B"
             />
           </TouchableOpacity>
 
-          {closedMaturedExpanded && (
-            <View style={styles.closedSectionList}>
-              {closedOrMaturedAccounts.length === 0 ? (
+          {archiveExpanded && (
+            <View style={styles.responsiveArchiveList}>
+              {stoppedOrMaturedPlans.length === 0 ? (
                 <Text style={styles.emptyFixedText}>
-                  কোনো বন্ধ বা ম্যাচিউর্ড অ্যাকাউন্ট নেই।
+                  কোনো বন্ধ বা ম্যাচিউর্ড সেভিংস/পলিসি নেই।
                 </Text>
               ) : (
-                closedOrMaturedAccounts.map((acc) => {
-                  const st = getAccountStatus(acc);
-                  const sum = computePlanSummary(acc);
-                  const statusLabel = st.isStopped
+                stoppedOrMaturedPlans.map((plan) => {
+                  const info = getPlanLifecycleInfo(plan);
+                  const prog = computePlanProgress(plan);
+                  const badgeText = info.isStopped
                     ? `বন্ধ (${
-                        typeof acc.stoppedFromAbs === 'number'
-                          ? formatAbsMonthLabel(acc.stoppedFromAbs)
+                        typeof plan.failedFromAbs === 'number'
+                          ? formatAbsMonthLabel(plan.failedFromAbs)
                           : ''
                       })`
                     : 'Matured';
 
                   return (
                     <TouchableOpacity
-                      key={acc.id}
-                      style={styles.closedAccountRow}
+                      key={plan.id}
+                      style={styles.responsiveArchiveRow}
                       activeOpacity={0.75}
-                      onPress={() => setDetailPlanId(acc.id)}
+                      onPress={() => setDetailPlanId(plan.id)}
                     >
-                      <View style={styles.closedAccountInfo}>
+                      <View style={styles.archiveRowMain}>
                         <View style={styles.descTitleRow}>
-                          <Text
-                            style={styles.closedAccountName}
-                            numberOfLines={1}
-                          >
-                            {acc.name}
+                          <Text style={styles.archiveItemName} numberOfLines={1}>
+                            {plan.name}
                           </Text>
                           <View
                             style={[
                               styles.statusPill,
-                              st.isStopped
+                              info.isStopped
                                 ? styles.stoppedPill
                                 : styles.maturedPill,
                             ]}
@@ -1232,32 +1188,32 @@ export default function SavingsScreen() {
                             <Text
                               style={[
                                 styles.statusPillText,
-                                st.isStopped
+                                info.isStopped
                                   ? { color: '#991B1B' }
                                   : { color: '#1E40AF' },
                               ]}
                             >
-                              {statusLabel}
+                              {badgeText}
                             </Text>
                           </View>
                         </View>
 
-                        <Text style={styles.closedAccountMeta} numberOfLines={1}>
-                          কিস্তি: {sum.paidInstallments}/{sum.duration} • জমা:{' '}
-                          {formatMoney(sum.paidAmount)} • বাকি:{' '}
-                          {formatMoney(sum.remainingAmount)}
+                        <Text style={styles.archiveMetaText} numberOfLines={1}>
+                          কিস্তি: {prog.paidMonths}/{prog.duration} • জমা:{' '}
+                          {formatMoney(prog.paidToDate)} • বাকি:{' '}
+                          {formatMoney(prog.remainingToPay)}
                         </Text>
-                        {acc.stopNote ? (
-                          <Text style={styles.closedAccountNote} numberOfLines={1}>
-                            নোট: {acc.stopNote}
+                        {plan.failReason ? (
+                          <Text style={styles.archiveReasonText} numberOfLines={1}>
+                            নোট: {plan.failReason}
                           </Text>
                         ) : null}
                       </View>
 
                       <TouchableOpacity
-                        onPress={() => openStrictDeleteModal(acc)}
+                        onPress={() => openStrictDeleteModal(plan)}
                         style={styles.deleteIconBtn}
-                        accessibilityLabel="Delete closed account"
+                        accessibilityLabel="Delete archived item"
                       >
                         <Ionicons
                           name="trash-outline"
@@ -1286,12 +1242,11 @@ export default function SavingsScreen() {
               {selectedDetailPlan?.name} ({selectedDetailPlan?.type})
             </Text>
 
-            {selectedDetailPlan && detailSummary && (
+            {selectedDetailPlan && detailProgress && (
               <View style={styles.detailCardBox}>
                 <Text style={styles.detailLine}>
-                  কিস্তি: {formatMoney(selectedDetailPlan.amount)} Tk. • সম্পন্ন
-                  কিস্তি: {detailSummary.paidInstallments}/
-                  {detailSummary.duration}
+                  কিস্তি: {formatMoney(selectedDetailPlan.amount)} Tk. • কিস্তির
+                  সংখ্যা: {detailProgress.paidMonths}/{detailProgress.duration}
                 </Text>
                 <Text
                   style={[
@@ -1299,7 +1254,7 @@ export default function SavingsScreen() {
                     { color: '#15803D', fontWeight: '700' },
                   ]}
                 >
-                  বর্তমান পর্যন্ত জমা: {formatMoney(detailSummary.paidAmount)}{' '}
+                  বর্তমান পর্যন্ত জমা: {formatMoney(detailProgress.paidToDate)}{' '}
                   Tk.
                 </Text>
                 <Text
@@ -1308,12 +1263,12 @@ export default function SavingsScreen() {
                     { color: '#B45309', fontWeight: '700' },
                   ]}
                 >
-                  আর কত দিতে হবে: {formatMoney(detailSummary.remainingAmount)}{' '}
-                  Tk. ({detailSummary.remainingInstallments} কিস্তি বাকি)
+                  আর কত দিতে হবে: {formatMoney(detailProgress.remainingToPay)}{' '}
+                  Tk. ({detailProgress.remainingMonths} কিস্তি বাকি)
                 </Text>
 
-                {selectedDetailPlan.isStoppedOrMatured &&
-                  typeof selectedDetailPlan.stoppedFromAbs === 'number' && (
+                {selectedDetailPlan.isFailed &&
+                  typeof selectedDetailPlan.failedFromAbs === 'number' && (
                     <Text
                       style={[
                         styles.detailLine,
@@ -1321,7 +1276,7 @@ export default function SavingsScreen() {
                       ]}
                     >
                       বন্ধ হয়েছে:{' '}
-                      {formatAbsMonthLabel(selectedDetailPlan.stoppedFromAbs)}{' '}
+                      {formatAbsMonthLabel(selectedDetailPlan.failedFromAbs)}{' '}
                       মাস থেকে
                     </Text>
                   )}
@@ -1368,35 +1323,35 @@ export default function SavingsScreen() {
                 <TextInput
                   style={styles.modalInput}
                   placeholder="যেমন: এই মাস থেকে আর দেওয়া হচ্ছে না"
-                  value={stopNoteInput}
-                  onChangeText={setStopNoteInput}
+                  value={failReasonInput}
+                  onChangeText={setFailReasonInput}
                 />
 
                 <TouchableOpacity
-                  style={styles.stopActionBtn}
-                  onPress={() => handleStopAccountFromMonth(selectedDetailPlan)}
+                  style={styles.failActionBtn}
+                  onPress={() => void handleStopPlanNow(selectedDetailPlan)}
                 >
                   <Ionicons
                     name="stop-circle-outline"
                     size={18}
                     color="#FFFFFF"
                   />
-                  <Text style={styles.stopActionBtnText}>
+                  <Text style={styles.failActionBtnText}>
                     {formatAbsMonthLabel(selectedStopMonthAbs)} থেকে বন্ধ করুন
                   </Text>
                 </TouchableOpacity>
 
-                {selectedDetailPlan.isStoppedOrMatured && (
+                {selectedDetailPlan.isFailed && (
                   <TouchableOpacity
-                    style={styles.reopenActionBtn}
-                    onPress={() => handleReopenAccount(selectedDetailPlan)}
+                    style={styles.resumeActionBtn}
+                    onPress={() => void handleResumePlan(selectedDetailPlan)}
                   >
                     <Ionicons
                       name="play-circle-outline"
                       size={18}
                       color="#FFFFFF"
                     />
-                    <Text style={styles.stopActionBtnText}>
+                    <Text style={styles.failActionBtnText}>
                       পুনরায় চালু করুন
                     </Text>
                   </TouchableOpacity>
@@ -1428,12 +1383,7 @@ export default function SavingsScreen() {
         </View>
       </Modal>
 
-      <Modal
-        visible={addModalVisible}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setAddModalVisible(false)}
-      >
+      <Modal visible={addModalVisible} transparent animationType="slide">
         <View style={styles.modalOverlay}>
           <View style={styles.modalCard}>
             <Text style={styles.modalTitle}>
@@ -1599,7 +1549,7 @@ export default function SavingsScreen() {
                     backgroundColor: isLoanEmiSelected ? '#EA580C' : '#16A34A',
                   },
                 ]}
-                onPress={handleAddSavingsPlan}
+                onPress={() => void handleAddSavingsPlan()}
               >
                 <Text style={{ color: '#FFFFFF', fontWeight: '600' }}>
                   Save
@@ -1610,12 +1560,7 @@ export default function SavingsScreen() {
         </View>
       </Modal>
 
-      <Modal
-        visible={Boolean(deleteTargetPlan)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setDeleteTargetPlan(null)}
-      >
+      <Modal visible={Boolean(deleteTargetPlan)} transparent animationType="fade">
         <View style={styles.modalOverlay}>
           <View style={styles.modalCard}>
             <Text style={[styles.modalTitle, { color: '#B91C1C' }]}>
@@ -1701,7 +1646,7 @@ export default function SavingsScreen() {
                       : '#FCA5A5',
                   },
                 ]}
-                onPress={handleConfirmStrictDelete}
+                onPress={() => void handleConfirmStrictDelete()}
               >
                 <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>
                   Permanent Delete
@@ -1923,7 +1868,7 @@ const styles = StyleSheet.create({
   activeLoanCellBg: {
     backgroundColor: '#FFFBEB',
   },
-  stoppedCellBg: {
+  failedCellBg: {
     backgroundColor: '#FEF2F2',
   },
   inactiveCellBg: {
@@ -1959,7 +1904,7 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: '#64748B',
   },
-  closedSectionWrap: {
+  responsiveArchiveWrap: {
     width: '100%',
     marginTop: 12,
     borderTopWidth: 1,
@@ -1967,7 +1912,7 @@ const styles = StyleSheet.create({
     borderColor: '#CBD5E1',
     backgroundColor: '#FFFFFF',
   },
-  closedSectionHeader: {
+  responsiveArchiveHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -1975,15 +1920,15 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     backgroundColor: '#E2E8F0',
   },
-  closedSectionTitle: {
+  responsiveArchiveTitle: {
     fontSize: 13,
     fontWeight: '700',
     color: '#0F172A',
   },
-  closedSectionList: {
+  responsiveArchiveList: {
     width: '100%',
   },
-  closedAccountRow: {
+  responsiveArchiveRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -1994,11 +1939,11 @@ const styles = StyleSheet.create({
     backgroundColor: '#F8FAFC',
     gap: 8,
   },
-  closedAccountInfo: {
+  archiveRowMain: {
     flex: 1,
     gap: 2,
   },
-  closedAccountName: {
+  archiveItemName: {
     fontSize: 12.5,
     fontWeight: '700',
     color: '#0F172A',
@@ -2019,11 +1964,11 @@ const styles = StyleSheet.create({
     fontSize: 9.5,
     fontWeight: '800',
   },
-  closedAccountMeta: {
+  archiveMetaText: {
     fontSize: 11,
     color: '#475569',
   },
-  closedAccountNote: {
+  archiveReasonText: {
     fontSize: 10.5,
     color: '#991B1B',
     fontStyle: 'italic',
@@ -2041,7 +1986,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: '#1E293B',
   },
-  stopActionBtn: {
+  failActionBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -2051,7 +1996,7 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     marginTop: 2,
   },
-  reopenActionBtn: {
+  resumeActionBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -2061,7 +2006,7 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     marginTop: 4,
   },
-  stopActionBtnText: {
+  failActionBtnText: {
     color: '#FFFFFF',
     fontSize: 12.5,
     fontWeight: '700',

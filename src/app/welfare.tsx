@@ -52,15 +52,6 @@ interface WelfareStoreData {
   loans: WelfareLoanItem[];
 }
 
-interface BudgetAllocationRow {
-  id: string;
-  ym: string;
-  dateLabel: string;
-  sortTimestamp: number;
-  label: string;
-  amount: number;
-}
-
 type StrictDeleteTarget =
   | {
       kind: 'income';
@@ -93,38 +84,6 @@ type StrictDeleteTarget =
     };
 
 const WELFARE_STORAGE_KEY = '@mybudget_welfare_fund_v1';
-const BUDGET_MONTH_KEY_PREFIX = '@mybudget_budget_v3_';
-const WELFARE_ROW_ID = 'cat-welfare-fund';
-
-const FISCAL_MONTHS = [
-  'July',
-  'August',
-  'September',
-  'October',
-  'November',
-  'December',
-  'January',
-  'February',
-  'March',
-  'April',
-  'May',
-  'June',
-];
-
-const MONTH_NAME_TO_NUM: Record<string, string> = {
-  January: '01',
-  February: '02',
-  March: '03',
-  April: '04',
-  May: '05',
-  June: '06',
-  July: '07',
-  August: '08',
-  September: '09',
-  October: '10',
-  November: '11',
-  December: '12',
-};
 
 function parseDDMMYYYYToTimestamp(dateStr: string | undefined): number {
   if (!dateStr) return 0;
@@ -133,23 +92,33 @@ function parseDDMMYYYYToTimestamp(dateStr: string | undefined): number {
   const day = Number(parts[0]);
   const month = Number(parts[1]) - 1;
   const year = Number(parts[2]);
-  if (!Number.isInteger(day) || !Number.isInteger(month) || !Number.isInteger(year)) {
+  if (
+    !Number.isInteger(day) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(year)
+  ) {
     return 0;
   }
   const dt = new Date(year, month, day);
-  if (dt.getFullYear() !== year || dt.getMonth() !== month || dt.getDate() !== day) {
+  if (
+    dt.getFullYear() !== year ||
+    dt.getMonth() !== month ||
+    dt.getDate() !== day
+  ) {
     return 0;
   }
   return Date.UTC(year, month, day);
 }
 
-function compareByDateDesc<T extends { date?: string; dateGiven?: string; createdAt?: number }>(
-  a: T,
-  b: T,
-  field: 'date' | 'dateGiven' = 'date'
-): number {
-  const ta = parseDDMMYYYYToTimestamp(field === 'dateGiven' ? a.dateGiven : a.date);
-  const tb = parseDDMMYYYYToTimestamp(field === 'dateGiven' ? b.dateGiven : b.date);
+function compareByDateDesc<
+  T extends { date?: string; dateGiven?: string; createdAt?: number },
+>(a: T, b: T, field: 'date' | 'dateGiven' = 'date'): number {
+  const ta = parseDDMMYYYYToTimestamp(
+    field === 'dateGiven' ? a.dateGiven : a.date
+  );
+  const tb = parseDDMMYYYYToTimestamp(
+    field === 'dateGiven' ? b.dateGiven : b.date
+  );
   if (tb !== ta) return tb - ta;
   return (b.createdAt || 0) - (a.createdAt || 0);
 }
@@ -187,52 +156,6 @@ function getTodayDDMMYYYY(): string {
   return `${d}/${m}/${y}`;
 }
 
-function getFiscalStartYearForNow(): number {
-  const now = new Date();
-  return now.getMonth() >= 6 ? now.getFullYear() : now.getFullYear() - 1;
-}
-
-function getYearMonthForFiscalMonth(month: string, startYear: number): string {
-  const idx = FISCAL_MONTHS.indexOf(month);
-  const calYear = idx >= 0 && idx <= 5 ? startYear : startYear + 1;
-  const mm = MONTH_NAME_TO_NUM[month] || '01';
-  return `${calYear}-${mm}`;
-}
-
-async function getBudgetWelfareAllocations(
-  startYear: number
-): Promise<BudgetAllocationRow[]> {
-  const results: BudgetAllocationRow[] = [];
-  for (const month of FISCAL_MONTHS) {
-    const ym = getYearMonthForFiscalMonth(month, startYear);
-    try {
-      const raw = await AsyncStorage.getItem(`${BUDGET_MONTH_KEY_PREFIX}${ym}`);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw) as {
-        rowAmounts?: { [rowId: string]: number };
-      };
-      const amtCents = safeToCents(parsed?.rowAmounts?.[WELFARE_ROW_ID]);
-      if (amtCents > 0) {
-        const [yrStr, moStr] = ym.split('-');
-        const yr = Number(yrStr) || startYear;
-        const mo = Number(moStr) || 1;
-        results.push({
-          id: `budget-alloc-${ym}`,
-          ym,
-          dateLabel: `01/${String(mo).padStart(2, '0')}/${yr}`,
-          sortTimestamp: Date.UTC(yr, mo - 1, 1),
-          label: `${month} ${yr}`,
-          amount: safeFromCents(amtCents),
-        });
-      }
-    } catch {
-      // ignore single month error
-    }
-  }
-  results.sort((a, b) => b.sortTimestamp - a.sortTimestamp);
-  return results;
-}
-
 export default function WelfareScreen() {
   const router = useRouter();
 
@@ -242,26 +165,35 @@ export default function WelfareScreen() {
     expenses: [],
     loans: [],
   });
-  const [budgetAllocations, setBudgetAllocations] = useState<BudgetAllocationRow[]>([]);
-  const [expandedLoanIds, setExpandedLoanIds] = useState<Record<string, boolean>>({});
+  const [expandedLoanIds, setExpandedLoanIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [givenLoansExpanded, setGivenLoansExpanded] = useState<boolean>(false);
 
   // Add Income / Expense Modal
-  const [cashFlowModalVisible, setCashFlowModalVisible] = useState<boolean>(false);
-  const [cashFlowMode, setCashFlowMode] = useState<'income' | 'expense'>('income');
+  const [cashFlowModalVisible, setCashFlowModalVisible] =
+    useState<boolean>(false);
+  const [cashFlowMode, setCashFlowMode] = useState<'income' | 'expense'>(
+    'income'
+  );
   const [cfDate, setCfDate] = useState<string>(getTodayDDMMYYYY());
   const [cfParty, setCfParty] = useState<string>('');
   const [cfAmount, setCfAmount] = useState<string>('');
   const [cfNote, setCfNote] = useState<string>('');
 
   // Add Loan Modal
-  const [addLoanModalVisible, setAddLoanModalVisible] = useState<boolean>(false);
+  const [addLoanModalVisible, setAddLoanModalVisible] =
+    useState<boolean>(false);
   const [loanBorrower, setLoanBorrower] = useState<string>('');
-  const [loanDateGiven, setLoanDateGiven] = useState<string>(getTodayDDMMYYYY());
+  const [loanDateGiven, setLoanDateGiven] = useState<string>(
+    getTodayDDMMYYYY()
+  );
   const [loanAmountGiven, setLoanAmountGiven] = useState<string>('');
   const [loanNote, setLoanNote] = useState<string>('');
 
   // Add Loan Repayment Modal
-  const [repayTargetLoan, setRepayTargetLoan] = useState<WelfareLoanItem | null>(null);
+  const [repayTargetLoan, setRepayTargetLoan] =
+    useState<WelfareLoanItem | null>(null);
   const [repayDate, setRepayDate] = useState<string>(getTodayDDMMYYYY());
   const [repayAmount, setRepayAmount] = useState<string>('');
   const [repayNote, setRepayNote] = useState<string>('');
@@ -274,14 +206,7 @@ export default function WelfareScreen() {
 
   const loadWelfareData = useCallback(async () => {
     try {
-      const startYr = getFiscalStartYearForNow();
-      const [raw, allocs] = await Promise.all([
-        AsyncStorage.getItem(WELFARE_STORAGE_KEY),
-        getBudgetWelfareAllocations(startYr),
-      ]);
-
-      setBudgetAllocations(allocs);
-
+      const raw = await AsyncStorage.getItem(WELFARE_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<WelfareStoreData>;
         setStore({
@@ -330,13 +255,28 @@ export default function WelfareScreen() {
   const sortedLoans = useMemo(() => {
     return [...store.loans]
       .sort((a, b) => compareByDateDesc(a, b, 'dateGiven'))
-      .map((loan) => ({
-        ...loan,
-        repayments: [...(loan.repayments || [])].sort((a, b) =>
-          compareByDateDesc(a, b, 'date')
-        ),
-      }));
+      .map((loan) => {
+        const givenCents = safeToCents(loan.amountGiven);
+        const returnedCents = (loan.repayments || []).reduce(
+          (s, r) => s + safeToCents(r.amount),
+          0
+        );
+        const dueCents = Math.max(0, givenCents - returnedCents);
+        return {
+          ...loan,
+          returnedVal: safeFromCents(returnedCents),
+          dueVal: safeFromCents(dueCents),
+          repayments: [...(loan.repayments || [])].sort((a, b) =>
+            compareByDateDesc(a, b, 'date')
+          ),
+        };
+      });
   }, [store.loans]);
+
+  const dueLoans = useMemo(
+    () => sortedLoans.filter((loan) => loan.dueVal > 0),
+    [sortedLoans]
+  );
 
   const openStrictDeleteDialog = (target: StrictDeleteTarget) => {
     setStrictDeleteTarget(target);
@@ -354,7 +294,9 @@ export default function WelfareScreen() {
     if (!strictDeleteTarget || !strictDeleteChecked) return false;
     const typed = strictDeleteTyped.trim().toLowerCase();
     const titleLower = strictDeleteTarget.title.trim().toLowerCase();
-    return typed === 'delete' || (titleLower.length > 0 && typed === titleLower);
+    return (
+      typed === 'delete' || (titleLower.length > 0 && typed === titleLower)
+    );
   }, [strictDeleteTarget, strictDeleteChecked, strictDeleteTyped]);
 
   const handleConfirmStrictDelete = async () => {
@@ -411,7 +353,7 @@ export default function WelfareScreen() {
       Alert.alert(
         'তথ্য অসম্পূর্ণ',
         cashFlowMode === 'income'
-          ? 'কথা থেকে টাকা এসেছে তা লিখুন।'
+          ? 'কোথা থেকে টাকা এসেছে তা লিখুন।'
           : 'কোথায় বা কাকে খরচ করা হয়েছে তা লিখুন।'
       );
       return;
@@ -443,6 +385,14 @@ export default function WelfareScreen() {
     }
 
     setCashFlowModalVisible(false);
+  };
+
+  const handleOpenAddLoanModal = () => {
+    setLoanBorrower('');
+    setLoanDateGiven(getTodayDDMMYYYY());
+    setLoanAmountGiven('');
+    setLoanNote('');
+    setAddLoanModalVisible(true);
   };
 
   const handleAddLoan = async () => {
@@ -539,15 +489,11 @@ export default function WelfareScreen() {
   };
 
   const summary = useMemo(() => {
-    const budgetAllocCents = budgetAllocations.reduce(
-      (s, a) => s + safeToCents(a.amount),
-      0
-    );
     const directIncomeCents = store.incomes.reduce(
       (s, i) => s + safeToCents(i.amount),
       0
     );
-    const totalFundCents = budgetAllocCents + directIncomeCents;
+    const totalFundCents = directIncomeCents;
 
     const totalExpenseCents = store.expenses.reduce(
       (s, e) => s + safeToCents(e.amount),
@@ -570,11 +516,10 @@ export default function WelfareScreen() {
       totalLoanDueCents += dueCents;
     });
 
-    const availableCashCents = totalFundCents - totalExpenseCents - totalLoanDueCents;
+    const availableCashCents =
+      totalFundCents - totalExpenseCents - totalLoanDueCents;
 
     return {
-      budgetAlloc: safeFromCents(budgetAllocCents),
-      directIncome: safeFromCents(directIncomeCents),
       totalFund: safeFromCents(totalFundCents),
       totalExpense: safeFromCents(totalExpenseCents),
       totalLoanGiven: safeFromCents(totalLoanGivenCents),
@@ -582,7 +527,7 @@ export default function WelfareScreen() {
       totalLoanDue: safeFromCents(totalLoanDueCents),
       availableCash: safeFromCents(availableCashCents),
     };
-  }, [budgetAllocations, store.incomes, store.expenses, store.loans]);
+  }, [store.incomes, store.expenses, store.loans]);
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -593,7 +538,7 @@ export default function WelfareScreen() {
         <View style={{ flex: 1 }}>
           <Text style={styles.headerTitle}>Welfare Fund</Text>
           <Text style={styles.headerSub} numberOfLines={1}>
-            Budget Allocation, Income, Expense &amp; Loan Ledger
+            Income, Expense &amp; Loan Ledger
           </Text>
         </View>
       </View>
@@ -605,9 +550,7 @@ export default function WelfareScreen() {
           <Text style={[styles.summaryAmount, { color: '#1E3A8A' }]}>
             {formatMoney(summary.totalFund)} Tk.
           </Text>
-          <Text style={styles.summaryTiny}>
-            Budget: {formatMoney(summary.budgetAlloc)} + আয়: {formatMoney(summary.directIncome)}
-          </Text>
+          <Text style={styles.summaryTiny}>Welfare আয়</Text>
         </View>
 
         <View style={[styles.summaryCard, { backgroundColor: '#FEE2E2' }]}>
@@ -649,7 +592,12 @@ export default function WelfareScreen() {
           style={[styles.tabBtn, activeTab === 'income' && styles.tabBtnActive]}
           onPress={() => setActiveTab('income')}
         >
-          <Text style={[styles.tabText, activeTab === 'income' && styles.tabTextActive]}>
+          <Text
+            style={[
+              styles.tabText,
+              activeTab === 'income' && styles.tabTextActive,
+            ]}
+          >
             আয় (Income)
           </Text>
         </TouchableOpacity>
@@ -658,7 +606,12 @@ export default function WelfareScreen() {
           style={[styles.tabBtn, activeTab === 'expense' && styles.tabBtnActive]}
           onPress={() => setActiveTab('expense')}
         >
-          <Text style={[styles.tabText, activeTab === 'expense' && styles.tabTextActive]}>
+          <Text
+            style={[
+              styles.tabText,
+              activeTab === 'expense' && styles.tabTextActive,
+            ]}
+          >
             খরচ (Expense)
           </Text>
         </TouchableOpacity>
@@ -667,7 +620,12 @@ export default function WelfareScreen() {
           style={[styles.tabBtn, activeTab === 'loans' && styles.tabBtnActive]}
           onPress={() => setActiveTab('loans')}
         >
-          <Text style={[styles.tabText, activeTab === 'loans' && styles.tabTextActive]}>
+          <Text
+            style={[
+              styles.tabText,
+              activeTab === 'loans' && styles.tabTextActive,
+            ]}
+          >
             ধার ও ফেরত (Loan)
           </Text>
         </TouchableOpacity>
@@ -675,481 +633,453 @@ export default function WelfareScreen() {
 
       <ScrollView contentContainerStyle={styles.contentContainer}>
         {activeTab === 'income' && (
-          <>
-            <TouchableOpacity
-              style={[styles.primaryActionBtn, { backgroundColor: '#16A34A' }]}
-              onPress={() => handleOpenCashFlowModal('income')}
-            >
-              <Ionicons name="add-circle-outline" size={18} color="#FFFFFF" />
-              <Text style={styles.primaryActionText}>+ নতুন Welfare আয় যোগ করুন</Text>
-            </TouchableOpacity>
-
-            {/* Budget Allocation Table */}
-            <View style={styles.sectionCard}>
-              <Text style={styles.sectionTitle}>
-                Budget থেকে আসা Welfare বরাদ্দ ({formatMoney(summary.budgetAlloc)} Tk.)
-              </Text>
-              {budgetAllocations.length === 0 ? (
-                <Text style={styles.emptyHint}>
-                  Budget পেজের Welfare Fund খাতে কোনো মাসিক বরাদ্দ দেওয়া হয়নি।
-                </Text>
-              ) : (
-                <ScrollView horizontal showsHorizontalScrollIndicator={true}>
-                  <View style={styles.tableBox}>
-                    <View style={[styles.tableRow, styles.tableHeaderRow]}>
-                      <Text style={[styles.tableCell, styles.colDate, styles.tableHeaderText]}>
-                        তারিখ
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colMonth, styles.tableHeaderText]}>
-                        মাস
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colAmount, styles.tableHeaderText]}>
-                        বরাদ্দ (Tk.)
-                      </Text>
-                    </View>
-                    {budgetAllocations.map((alloc, idx) => (
-                      <View
-                        key={alloc.id}
-                        style={[
-                          styles.tableRow,
-                          idx % 2 === 1 && styles.tableZebraRow,
-                        ]}
-                      >
-                        <Text style={[styles.tableCell, styles.colDate, styles.tableCellText]}>
-                          {alloc.dateLabel}
-                        </Text>
-                        <Text style={[styles.tableCell, styles.colMonth, styles.tableCellBold]}>
-                          {alloc.label}
-                        </Text>
-                        <Text
-                          style={[
-                            styles.tableCell,
-                            styles.colAmount,
-                            styles.tableCellNum,
-                            { color: '#1D4ED8' },
-                          ]}
-                        >
-                          +{formatMoney(alloc.amount)}
-                        </Text>
-                      </View>
-                    ))}
-                  </View>
-                </ScrollView>
-              )}
-            </View>
-
-            {/* Direct Income Table */}
-            <View style={styles.sectionCard}>
-              <Text style={styles.sectionTitle}>
+          <View style={styles.responsiveSection}>
+            <View style={styles.tableTopHeader}>
+              <Text style={styles.tableHeading}>
                 Welfare আয়ের তালিকা ({sortedIncomes.length})
               </Text>
+              <TouchableOpacity
+                style={[styles.headerPlusBtn, { backgroundColor: '#16A34A' }]}
+                onPress={() => handleOpenCashFlowModal('income')}
+                accessibilityLabel="নতুন Welfare আয় যোগ করুন"
+              >
+                <Ionicons name="add" size={20} color="#FFFFFF" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.responsiveTable}>
+              <View style={[styles.flexRow, styles.tableHeaderRow]}>
+                <Text style={[styles.flexCell, styles.wDate, styles.tableHeaderText]}>
+                  তারিখ
+                </Text>
+                <Text style={[styles.flexCell, styles.flexGrow, styles.tableHeaderText]}>
+                  উৎস / বিবরণ
+                </Text>
+                <Text style={[styles.flexCell, styles.wAmt, styles.tableHeaderText]}>
+                  টাকা (Tk.)
+                </Text>
+                <Text style={[styles.flexCell, styles.wDeleteCol, styles.tableHeaderText]}>
+                  মুছুন
+                </Text>
+              </View>
+
               {sortedIncomes.length === 0 ? (
-                <Text style={styles.emptyHint}>কোনো অতিরিক্ত Welfare আয় যোগ করা হয়নি।</Text>
+                <Text style={styles.emptyHint}>
+                  কোনো Welfare আয় যোগ করা হয়নি। + বাটনে চাপুন।
+                </Text>
               ) : (
-                <ScrollView horizontal showsHorizontalScrollIndicator={true}>
-                  <View style={styles.tableBox}>
-                    <View style={[styles.tableRow, styles.tableHeaderRow]}>
-                      <Text style={[styles.tableCell, styles.colDate, styles.tableHeaderText]}>
-                        তারিখ
+                sortedIncomes.map((inc, idx) => (
+                  <View
+                    key={inc.id}
+                    style={[
+                      styles.flexRow,
+                      idx % 2 === 1 && styles.tableZebraRow,
+                    ]}
+                  >
+                    <Text style={[styles.flexCell, styles.wDate, styles.tableCellText]}>
+                      {inc.date}
+                    </Text>
+                    <View style={[styles.flexCell, styles.flexGrow]}>
+                      <Text style={styles.tableCellBold} numberOfLines={2}>
+                        {inc.sourceOrTarget}
                       </Text>
-                      <Text style={[styles.tableCell, styles.colParty, styles.tableHeaderText]}>
-                        উৎস / বিবরণ
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colAmount, styles.tableHeaderText]}>
-                        টাকা (Tk.)
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colActionSmall, styles.tableHeaderText]}>
-                        মুছুন
-                      </Text>
+                      {inc.note ? (
+                        <Text style={styles.tableSubText} numberOfLines={1}>
+                          {inc.note}
+                        </Text>
+                      ) : null}
                     </View>
-                    {sortedIncomes.map((inc, idx) => (
+                    <Text
+                      style={[
+                        styles.flexCell,
+                        styles.wAmt,
+                        styles.tableCellNum,
+                        { color: '#15803D' },
+                      ]}
+                    >
+                      +{formatMoney(inc.amount)}
+                    </Text>
+                    <View style={[styles.flexCell, styles.wDeleteCol, styles.centerCell]}>
+                      <TouchableOpacity
+                        onPress={() =>
+                          openStrictDeleteDialog({
+                            kind: 'income',
+                            id: inc.id,
+                            title: inc.sourceOrTarget,
+                            subtitle: `তারিখ: ${inc.date}`,
+                            amount: inc.amount,
+                          })
+                        }
+                        style={styles.deleteBtnSmall}
+                        accessibilityLabel="Delete Welfare Income"
+                      >
+                        <Ionicons name="trash-outline" size={15} color="#DC2626" />
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ))
+              )}
+            </View>
+          </View>
+        )}
+
+        {activeTab === 'expense' && (
+          <View style={styles.responsiveSection}>
+            <View style={styles.tableTopHeader}>
+              <Text style={styles.tableHeading}>
+                Welfare খরচের তালিকা ({sortedExpenses.length})
+              </Text>
+              <TouchableOpacity
+                style={[styles.headerPlusBtn, { backgroundColor: '#DC2626' }]}
+                onPress={() => handleOpenCashFlowModal('expense')}
+                accessibilityLabel="নতুন Welfare খরচ যোগ করুন"
+              >
+                <Ionicons name="add" size={20} color="#FFFFFF" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.responsiveTable}>
+              <View style={[styles.flexRow, styles.tableHeaderRow]}>
+                <Text style={[styles.flexCell, styles.wDate, styles.tableHeaderText]}>
+                  তারিখ
+                </Text>
+                <Text style={[styles.flexCell, styles.flexGrow, styles.tableHeaderText]}>
+                  খাতের বিবরণ
+                </Text>
+                <Text style={[styles.flexCell, styles.wAmt, styles.tableHeaderText]}>
+                  টাকা (Tk.)
+                </Text>
+                <Text style={[styles.flexCell, styles.wDeleteCol, styles.tableHeaderText]}>
+                  মুছুন
+                </Text>
+              </View>
+
+              {sortedExpenses.length === 0 ? (
+                <Text style={styles.emptyHint}>
+                  কোনো খরচের রেকর্ড নেই। + বাটনে চাপুন।
+                </Text>
+              ) : (
+                sortedExpenses.map((exp, idx) => (
+                  <View
+                    key={exp.id}
+                    style={[
+                      styles.flexRow,
+                      idx % 2 === 1 && styles.tableZebraRow,
+                    ]}
+                  >
+                    <Text style={[styles.flexCell, styles.wDate, styles.tableCellText]}>
+                      {exp.date}
+                    </Text>
+                    <View style={[styles.flexCell, styles.flexGrow]}>
+                      <Text style={styles.tableCellBold} numberOfLines={2}>
+                        {exp.sourceOrTarget}
+                      </Text>
+                      {exp.note ? (
+                        <Text style={styles.tableSubText} numberOfLines={1}>
+                          {exp.note}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <Text
+                      style={[
+                        styles.flexCell,
+                        styles.wAmt,
+                        styles.tableCellNum,
+                        { color: '#B91C1C' },
+                      ]}
+                    >
+                      -{formatMoney(exp.amount)}
+                    </Text>
+                    <View style={[styles.flexCell, styles.wDeleteCol, styles.centerCell]}>
+                      <TouchableOpacity
+                        onPress={() =>
+                          openStrictDeleteDialog({
+                            kind: 'expense',
+                            id: exp.id,
+                            title: exp.sourceOrTarget,
+                            subtitle: `তারিখ: ${exp.date}`,
+                            amount: exp.amount,
+                          })
+                        }
+                        style={styles.deleteBtnSmall}
+                        accessibilityLabel="Delete Welfare Expense"
+                      >
+                        <Ionicons name="trash-outline" size={15} color="#DC2626" />
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ))
+              )}
+            </View>
+          </View>
+        )}
+
+        {activeTab === 'loans' && (
+          <View style={styles.responsiveSection}>
+            {/* Title Line: বাঁয়ে বাকির তালিকা, মাঝে মোট বাকি, শেষে + বাটন */}
+            <View style={styles.loanTitleBar}>
+              <Text style={styles.tableHeading}>
+                বাকির তালিকা ({dueLoans.length})
+              </Text>
+              <Text style={styles.loanCenterDueText}>
+                মোট বাকি: {formatMoney(summary.totalLoanDue)} Tk.
+              </Text>
+              <TouchableOpacity
+                style={[styles.headerPlusBtn, { backgroundColor: '#2563EB' }]}
+                onPress={handleOpenAddLoanModal}
+                accessibilityLabel="নতুন ধার দিন"
+              >
+                <Ionicons name="add" size={20} color="#FFFFFF" />
+              </TouchableOpacity>
+            </View>
+
+            {/* বাকির তালিকা টেবিল */}
+            <View style={styles.responsiveTable}>
+              <View style={[styles.flexRow, styles.tableHeaderRow]}>
+                <Text style={[styles.flexCell, styles.flexGrow, styles.tableHeaderText]}>
+                  গ্রহীতা
+                </Text>
+                <Text style={[styles.flexCell, styles.wSmallAmt, styles.tableHeaderText]}>
+                  ফেরত
+                </Text>
+                <Text style={[styles.flexCell, styles.wSmallAmt, styles.tableHeaderText]}>
+                  বাকি
+                </Text>
+                <Text style={[styles.flexCell, styles.wCleanActionCol, styles.tableHeaderText]}>
+                  হিসাব
+                </Text>
+              </View>
+
+              {dueLoans.length === 0 ? (
+                <Text style={styles.emptyHint}>
+                  বর্তমানে কারো কাছে কোনো বাকি নেই। নতুন ধার দিতে + বাটনে চাপুন।
+                </Text>
+              ) : (
+                dueLoans.map((loan, idx) => {
+                  const repaymentCount = loan.repayments.length;
+                  const isExpanded = Boolean(expandedLoanIds[loan.id]);
+
+                  return (
+                    <React.Fragment key={loan.id}>
                       <View
-                        key={inc.id}
                         style={[
-                          styles.tableRow,
+                          styles.flexRow,
                           idx % 2 === 1 && styles.tableZebraRow,
                         ]}
                       >
-                        <Text style={[styles.tableCell, styles.colDate, styles.tableCellText]}>
-                          {inc.date}
-                        </Text>
-                        <View style={[styles.tableCell, styles.colParty]}>
+                        <View style={[styles.flexCell, styles.flexGrow]}>
                           <Text style={styles.tableCellBold} numberOfLines={1}>
-                            {inc.sourceOrTarget}
+                            {loan.borrowerName}
                           </Text>
-                          {inc.note ? (
-                            <Text style={styles.tableSubText} numberOfLines={1}>
-                              {inc.note}
-                            </Text>
-                          ) : null}
+                          <Text style={styles.tableSubText} numberOfLines={1}>
+                            ধার: {formatMoney(loan.amountGiven)} Tk. ({loan.dateGiven})
+                          </Text>
+                          {repaymentCount > 0 && (
+                            <TouchableOpacity
+                              style={styles.historyChipBtn}
+                              onPress={() => toggleLoanRepaymentsExpand(loan.id)}
+                              accessibilityLabel="ফেরতের তালিকা দেখুন"
+                            >
+                              <Text style={styles.historyChipText}>
+                                {repaymentCount}টি ফেরত
+                              </Text>
+                              <Ionicons
+                                name={isExpanded ? 'chevron-up' : 'chevron-down'}
+                                size={13}
+                                color="#1E3A8A"
+                              />
+                            </TouchableOpacity>
+                          )}
                         </View>
                         <Text
                           style={[
-                            styles.tableCell,
-                            styles.colAmount,
+                            styles.flexCell,
+                            styles.wSmallAmt,
                             styles.tableCellNum,
                             { color: '#15803D' },
                           ]}
                         >
-                          +{formatMoney(inc.amount)}
+                          {formatMoney(loan.returnedVal)}
                         </Text>
-                        <View style={[styles.tableCell, styles.colActionSmall, styles.centerCell]}>
-                          <TouchableOpacity
-                            onPress={() =>
-                              openStrictDeleteDialog({
-                                kind: 'income',
-                                id: inc.id,
-                                title: inc.sourceOrTarget,
-                                subtitle: `তারিখ: ${inc.date}`,
-                                amount: inc.amount,
-                              })
-                            }
-                            style={styles.deleteBtnSmall}
-                            accessibilityLabel="Delete Welfare Income"
-                          >
-                            <Ionicons name="trash-outline" size={16} color="#DC2626" />
-                          </TouchableOpacity>
-                        </View>
-                      </View>
-                    ))}
-                  </View>
-                </ScrollView>
-              )}
-            </View>
-          </>
-        )}
-
-        {activeTab === 'expense' && (
-          <>
-            <TouchableOpacity
-              style={[styles.primaryActionBtn, { backgroundColor: '#DC2626' }]}
-              onPress={() => handleOpenCashFlowModal('expense')}
-            >
-              <Ionicons name="remove-circle-outline" size={18} color="#FFFFFF" />
-              <Text style={styles.primaryActionText}>+ নতুন Welfare খরচ যোগ করুন</Text>
-            </TouchableOpacity>
-
-            {/* Expense Table */}
-            <View style={styles.sectionCard}>
-              <Text style={styles.sectionTitle}>
-                Welfare খরচের তালিকা ({sortedExpenses.length})
-              </Text>
-              {sortedExpenses.length === 0 ? (
-                <Text style={styles.emptyHint}>কোনো খরচের রেকর্ড নেই।</Text>
-              ) : (
-                <ScrollView horizontal showsHorizontalScrollIndicator={true}>
-                  <View style={styles.tableBox}>
-                    <View style={[styles.tableRow, styles.tableHeaderRow]}>
-                      <Text style={[styles.tableCell, styles.colDate, styles.tableHeaderText]}>
-                        তারিখ
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colParty, styles.tableHeaderText]}>
-                        খাতের বিবরণ
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colAmount, styles.tableHeaderText]}>
-                        টাকা (Tk.)
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colActionSmall, styles.tableHeaderText]}>
-                        মুছুন
-                      </Text>
-                    </View>
-                    {sortedExpenses.map((exp, idx) => (
-                      <View
-                        key={exp.id}
-                        style={[
-                          styles.tableRow,
-                          idx % 2 === 1 && styles.tableZebraRow,
-                        ]}
-                      >
-                        <Text style={[styles.tableCell, styles.colDate, styles.tableCellText]}>
-                          {exp.date}
-                        </Text>
-                        <View style={[styles.tableCell, styles.colParty]}>
-                          <Text style={styles.tableCellBold} numberOfLines={1}>
-                            {exp.sourceOrTarget}
-                          </Text>
-                          {exp.note ? (
-                            <Text style={styles.tableSubText} numberOfLines={1}>
-                              {exp.note}
-                            </Text>
-                          ) : null}
-                        </View>
                         <Text
                           style={[
-                            styles.tableCell,
-                            styles.colAmount,
+                            styles.flexCell,
+                            styles.wSmallAmt,
                             styles.tableCellNum,
                             { color: '#B91C1C' },
                           ]}
                         >
-                          -{formatMoney(exp.amount)}
+                          {formatMoney(loan.dueVal)}
                         </Text>
-                        <View style={[styles.tableCell, styles.colActionSmall, styles.centerCell]}>
+                        <View style={[styles.flexCell, styles.wCleanActionCol, styles.centerCell]}>
                           <TouchableOpacity
-                            onPress={() =>
-                              openStrictDeleteDialog({
-                                kind: 'expense',
-                                id: exp.id,
-                                title: exp.sourceOrTarget,
-                                subtitle: `তারিখ: ${exp.date}`,
-                                amount: exp.amount,
-                              })
-                            }
-                            style={styles.deleteBtnSmall}
-                            accessibilityLabel="Delete Welfare Expense"
+                            style={styles.inlineRepayBtn}
+                            onPress={() => openRepayModal(loan)}
                           >
-                            <Ionicons name="trash-outline" size={16} color="#DC2626" />
+                            <Text style={styles.inlineRepayBtnText}>ফেরত</Text>
                           </TouchableOpacity>
                         </View>
                       </View>
-                    ))}
-                  </View>
-                </ScrollView>
-              )}
-            </View>
-          </>
-        )}
 
-        {activeTab === 'loans' && (
-          <>
-            <View style={styles.loanTotalBanner}>
-              <Text style={styles.loanBannerTitle}>
-                সবার মিলিয়ে মোট ফেরত আসতে বাকি আছে:
-              </Text>
-              <Text style={styles.loanBannerAmount}>
-                {formatMoney(summary.totalLoanDue)} Tk.
-              </Text>
-            </View>
-
-            <TouchableOpacity
-              style={[styles.primaryActionBtn, { backgroundColor: '#2563EB' }]}
-              onPress={() => {
-                setLoanBorrower('');
-                setLoanDateGiven(getTodayDDMMYYYY());
-                setLoanAmountGiven('');
-                setLoanNote('');
-                setAddLoanModalVisible(true);
-              }}
-            >
-              <Ionicons name="add-circle-outline" size={18} color="#FFFFFF" />
-              <Text style={styles.primaryActionText}>+ নতুন ধার দিন (Give Loan)</Text>
-            </TouchableOpacity>
-
-            <View style={styles.sectionCard}>
-              <Text style={styles.sectionTitle}>
-                ধার দেওয়ার তালিকা ({sortedLoans.length})
-              </Text>
-              {sortedLoans.length === 0 ? (
-                <Text style={styles.emptyHint}>Welfare ফান্ড থেকে কাউকে ধার দেওয়া হয়নি।</Text>
-              ) : (
-                <ScrollView horizontal showsHorizontalScrollIndicator={true}>
-                  <View style={styles.tableBox}>
-                    {/* Loan Table Header */}
-                    <View style={[styles.tableRow, styles.tableHeaderRow]}>
-                      <Text style={[styles.tableCell, styles.colDate, styles.tableHeaderText]}>
-                        তারিখ
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colBorrower, styles.tableHeaderText]}>
-                        গ্রহীতা
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colLoanNum, styles.tableHeaderText]}>
-                        ধার (Tk.)
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colLoanNum, styles.tableHeaderText]}>
-                        ফেরত (Tk.)
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colLoanNum, styles.tableHeaderText]}>
-                        বাকি (Tk.)
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colRepayAction, styles.tableHeaderText]}>
-                        ফেরত
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colArrow, styles.tableHeaderText]}>
-                        তালিকা
-                      </Text>
-                      <Text style={[styles.tableCell, styles.colActionSmall, styles.tableHeaderText]}>
-                        মুছুন
-                      </Text>
-                    </View>
-
-                    {sortedLoans.map((loan, idx) => {
-                      const givenCents = safeToCents(loan.amountGiven);
-                      const returnedCents = (loan.repayments || []).reduce(
-                        (s, r) => s + safeToCents(r.amount),
-                        0
-                      );
-                      const dueCents = Math.max(0, givenCents - returnedCents);
-                      const dueVal = safeFromCents(dueCents);
-                      const returnedVal = safeFromCents(returnedCents);
-                      const repaymentCount = (loan.repayments || []).length;
-                      const isExpanded = Boolean(expandedLoanIds[loan.id]);
-
-                      return (
-                        <React.Fragment key={loan.id}>
-                          <View
-                            style={[
-                              styles.tableRow,
-                              idx % 2 === 1 && styles.tableZebraRow,
-                            ]}
-                          >
-                            <Text style={[styles.tableCell, styles.colDate, styles.tableCellText]}>
-                              {loan.dateGiven}
+                      {isExpanded && repaymentCount > 0 && (
+                        <View style={styles.expandedRepayContainer}>
+                          <Text style={styles.expandedRepayHeading}>
+                            {loan.borrowerName} — ফেরত দেওয়ার তালিকা ({repaymentCount})
+                          </Text>
+                          <View style={[styles.flexRow, styles.subTableHeader]}>
+                            <Text style={[styles.subCell, styles.wDate, styles.subHeaderText]}>
+                              তারিখ
                             </Text>
-                            <View style={[styles.tableCell, styles.colBorrower]}>
-                              <Text style={styles.tableCellBold} numberOfLines={1}>
-                                {loan.borrowerName}
-                              </Text>
-                              {loan.note ? (
-                                <Text style={styles.tableSubText} numberOfLines={1}>
-                                  {loan.note}
-                                </Text>
-                              ) : null}
-                            </View>
-                            <Text style={[styles.tableCell, styles.colLoanNum, styles.tableCellNum]}>
-                              {formatMoney(loan.amountGiven)}
+                            <Text style={[styles.subCell, styles.flexGrow, styles.subHeaderText]}>
+                              নোট
                             </Text>
-                            <Text
-                              style={[
-                                styles.tableCell,
-                                styles.colLoanNum,
-                                styles.tableCellNum,
-                                { color: '#15803D' },
-                              ]}
-                            >
-                              {formatMoney(returnedVal)}
+                            <Text style={[styles.subCell, styles.wSmallAmt, styles.subHeaderText]}>
+                              ফেরত
                             </Text>
-                            <Text
-                              style={[
-                                styles.tableCell,
-                                styles.colLoanNum,
-                                styles.tableCellNum,
-                                { color: dueVal > 0 ? '#B91C1C' : '#15803D' },
-                              ]}
-                            >
-                              {dueVal > 0 ? formatMoney(dueVal) : '0.00'}
+                            <Text style={[styles.subCell, styles.wDeleteCol, styles.subHeaderText]}>
+                              মুছুন
                             </Text>
-
-                            {/* Right-side Repay Button */}
-                            <View style={[styles.tableCell, styles.colRepayAction, styles.centerCell]}>
-                              {dueVal > 0 ? (
-                                <TouchableOpacity
-                                  style={styles.inlineRepayBtn}
-                                  onPress={() => openRepayModal(loan)}
-                                >
-                                  <Text style={styles.inlineRepayBtnText}>ফেরত</Text>
-                                </TouchableOpacity>
-                              ) : (
-                                <Text style={styles.paidBadgeText}>পরিশোধ</Text>
-                              )}
-                            </View>
-
-                            {/* Down Arrow for Multiple / Any Repayments */}
-                            <View style={[styles.tableCell, styles.colArrow, styles.centerCell]}>
-                              {repaymentCount > 0 ? (
-                                <TouchableOpacity
-                                  style={styles.arrowToggleBtn}
-                                  onPress={() => toggleLoanRepaymentsExpand(loan.id)}
-                                  accessibilityLabel="Toggle repayment history"
-                                >
-                                  <Ionicons
-                                    name={isExpanded ? 'chevron-up' : 'chevron-down'}
-                                    size={16}
-                                    color="#1E3A8A"
-                                  />
-                                  <Text style={styles.arrowCountText}>{repaymentCount}</Text>
-                                </TouchableOpacity>
-                              ) : (
-                                <Text style={styles.dashText}>-</Text>
-                              )}
-                            </View>
-
-                            <View style={[styles.tableCell, styles.colActionSmall, styles.centerCell]}>
-                              <TouchableOpacity
-                                onPress={() =>
-                                  openStrictDeleteDialog({
-                                    kind: 'loan',
-                                    id: loan.id,
-                                    title: loan.borrowerName,
-                                    subtitle: `ধার: ${formatMoney(loan.amountGiven)} Tk. • বাকি: ${formatMoney(dueVal)} Tk.`,
-                                    amount: loan.amountGiven,
-                                  })
-                                }
-                                style={styles.deleteBtnSmall}
-                                accessibilityLabel="Delete Loan Record"
-                              >
-                                <Ionicons name="trash-outline" size={16} color="#DC2626" />
-                              </TouchableOpacity>
-                            </View>
                           </View>
-
-                          {/* Expanded Repayment Sub-Table */}
-                          {isExpanded && repaymentCount > 0 && (
-                            <View style={styles.expandedRepayContainer}>
-                              <Text style={styles.expandedRepayHeading}>
-                                {loan.borrowerName} — ফেরত দেওয়ার তালিকা ({repaymentCount})
+                          {loan.repayments.map((rep) => (
+                            <View key={rep.id} style={styles.flexRow}>
+                              <Text style={[styles.subCell, styles.wDate, styles.tableCellText]}>
+                                {rep.date}
                               </Text>
-                              <View style={[styles.subTableRow, styles.subTableHeader]}>
-                                <Text style={[styles.subCell, styles.colDate, styles.subHeaderText]}>
-                                  ফেরতের তারিখ
-                                </Text>
-                                <Text style={[styles.subCell, styles.colParty, styles.subHeaderText]}>
-                                  নোট / বিবরণ
-                                </Text>
-                                <Text style={[styles.subCell, styles.colAmount, styles.subHeaderText]}>
-                                  ফেরত (Tk.)
-                                </Text>
-                                <Text style={[styles.subCell, styles.colActionSmall, styles.subHeaderText]}>
-                                  মুছুন
-                                </Text>
+                              <Text
+                                style={[styles.subCell, styles.flexGrow, styles.tableCellText]}
+                                numberOfLines={1}
+                              >
+                                {rep.note || '-'}
+                              </Text>
+                              <Text
+                                style={[
+                                  styles.subCell,
+                                  styles.wSmallAmt,
+                                  styles.tableCellNum,
+                                  { color: '#15803D' },
+                                ]}
+                              >
+                                +{formatMoney(rep.amount)}
+                              </Text>
+                              <View style={[styles.subCell, styles.wDeleteCol, styles.centerCell]}>
+                                <TouchableOpacity
+                                  onPress={() =>
+                                    openStrictDeleteDialog({
+                                      kind: 'repayment',
+                                      loanId: loan.id,
+                                      repaymentId: rep.id,
+                                      title: `${loan.borrowerName} Repayment`,
+                                      subtitle: `ফেরতের তারিখ: ${rep.date}`,
+                                      amount: rep.amount,
+                                    })
+                                  }
+                                  style={styles.deleteBtnSmall}
+                                  accessibilityLabel="Delete Repayment Entry"
+                                >
+                                  <Ionicons name="trash-outline" size={14} color="#DC2626" />
+                                </TouchableOpacity>
                               </View>
-                              {loan.repayments.map((rep) => (
-                                <View key={rep.id} style={styles.subTableRow}>
-                                  <Text style={[styles.subCell, styles.colDate, styles.tableCellText]}>
-                                    {rep.date}
-                                  </Text>
-                                  <Text style={[styles.subCell, styles.colParty, styles.tableCellText]} numberOfLines={1}>
-                                    {rep.note || '-'}
-                                  </Text>
-                                  <Text
-                                    style={[
-                                      styles.subCell,
-                                      styles.colAmount,
-                                      styles.tableCellNum,
-                                      { color: '#15803D' },
-                                    ]}
-                                  >
-                                    +{formatMoney(rep.amount)}
-                                  </Text>
-                                  <View style={[styles.subCell, styles.colActionSmall, styles.centerCell]}>
-                                    <TouchableOpacity
-                                      onPress={() =>
-                                        openStrictDeleteDialog({
-                                          kind: 'repayment',
-                                          loanId: loan.id,
-                                          repaymentId: rep.id,
-                                          title: `${loan.borrowerName} Repayment`,
-                                          subtitle: `ফেরতের তারিখ: ${rep.date}`,
-                                          amount: rep.amount,
-                                        })
-                                      }
-                                      style={styles.deleteBtnSmall}
-                                      accessibilityLabel="Delete Repayment Entry"
-                                    >
-                                      <Ionicons name="trash-outline" size={14} color="#DC2626" />
-                                    </TouchableOpacity>
-                                  </View>
-                                </View>
-                              ))}
                             </View>
-                          )}
-                        </React.Fragment>
-                      );
-                    })}
-                  </View>
-                </ScrollView>
+                          ))}
+                        </View>
+                      )}
+                    </React.Fragment>
+                  );
+                })
               )}
+
+              {/* বাকির টেবিলের একদম শেষ লাইনের নিচে Expand বাটন */}
+              <TouchableOpacity
+                style={styles.bottomExpandBar}
+                onPress={() => setGivenLoansExpanded((prev) => !prev)}
+                accessibilityLabel="ধার দেওয়ার তালিকা দেখুন"
+              >
+                <Text style={styles.bottomExpandText}>
+                  ধার দেওয়ার তালিকা ({sortedLoans.length})
+                </Text>
+                <Ionicons
+                  name={givenLoansExpanded ? 'chevron-up' : 'chevron-down'}
+                  size={18}
+                  color="#1E3A8A"
+                />
+              </TouchableOpacity>
             </View>
-          </>
+
+            {/* Expand করলে নিচে ধার দেওয়ার তালিকা দেখা যাবে */}
+            {givenLoansExpanded && (
+              <View style={styles.expandedGivenLoansBox}>
+                <Text style={styles.givenLoansHeading}>
+                  ধার দেওয়ার তালিকা ({sortedLoans.length})
+                </Text>
+                <View style={styles.responsiveTable}>
+                  <View style={[styles.flexRow, styles.tableHeaderRow]}>
+                    <Text style={[styles.flexCell, styles.wDate, styles.tableHeaderText]}>
+                      তারিখ
+                    </Text>
+                    <Text style={[styles.flexCell, styles.flexGrow, styles.tableHeaderText]}>
+                      গ্রহীতা
+                    </Text>
+                    <Text style={[styles.flexCell, styles.wAmt, styles.tableHeaderText]}>
+                      ধার (Tk.)
+                    </Text>
+                    <Text style={[styles.flexCell, styles.wDeleteCol, styles.tableHeaderText]}>
+                      মুছুন
+                    </Text>
+                  </View>
+
+                  {sortedLoans.length === 0 ? (
+                    <Text style={styles.emptyHint}>
+                      Welfare ফান্ড থেকে কাউকে ধার দেওয়া হয়নি।
+                    </Text>
+                  ) : (
+                    sortedLoans.map((loan, idx) => (
+                      <View
+                        key={loan.id}
+                        style={[
+                          styles.flexRow,
+                          idx % 2 === 1 && styles.tableZebraRow,
+                        ]}
+                      >
+                        <Text style={[styles.flexCell, styles.wDate, styles.tableCellText]}>
+                          {loan.dateGiven}
+                        </Text>
+                        <View style={[styles.flexCell, styles.flexGrow]}>
+                          <Text style={styles.tableCellBold} numberOfLines={2}>
+                            {loan.borrowerName}
+                          </Text>
+                          {loan.note ? (
+                            <Text style={styles.tableSubText} numberOfLines={1}>
+                              {loan.note}
+                            </Text>
+                          ) : null}
+                        </View>
+                        <Text style={[styles.flexCell, styles.wAmt, styles.tableCellNum]}>
+                          {formatMoney(loan.amountGiven)}
+                        </Text>
+                        <View style={[styles.flexCell, styles.wDeleteCol, styles.centerCell]}>
+                          <TouchableOpacity
+                            onPress={() =>
+                              openStrictDeleteDialog({
+                                kind: 'loan',
+                                id: loan.id,
+                                title: loan.borrowerName,
+                                subtitle: `ধার: ${formatMoney(loan.amountGiven)} Tk. • বাকি: ${formatMoney(loan.dueVal)} Tk.`,
+                                amount: loan.amountGiven,
+                              })
+                            }
+                            style={styles.deleteBtnSmall}
+                            accessibilityLabel="Delete Loan Record"
+                          >
+                            <Ionicons name="trash-outline" size={15} color="#DC2626" />
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    ))
+                  )}
+                </View>
+              </View>
+            )}
+          </View>
         )}
       </ScrollView>
 
@@ -1217,12 +1147,16 @@ export default function WelfareScreen() {
                   style={[
                     styles.modalBtn,
                     {
-                      backgroundColor: canConfirmStrictDelete ? '#DC2626' : '#FCA5A5',
+                      backgroundColor: canConfirmStrictDelete
+                        ? '#DC2626'
+                        : '#FCA5A5',
                     },
                   ]}
                   onPress={() => void handleConfirmStrictDelete()}
                 >
-                  <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Permanent Delete</Text>
+                  <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>
+                    Permanent Delete
+                  </Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -1248,7 +1182,7 @@ export default function WelfareScreen() {
               style={styles.modalInput}
               value={cfDate}
               onChangeText={setCfDate}
-              placeholder="23/11/2026"
+              placeholder="29/11/2026"
             />
 
             <Text style={styles.inputLabel}>
@@ -1294,11 +1228,16 @@ export default function WelfareScreen() {
               <TouchableOpacity
                 style={[
                   styles.modalBtn,
-                  { backgroundColor: cashFlowMode === 'income' ? '#16A34A' : '#DC2626' },
+                  {
+                    backgroundColor:
+                      cashFlowMode === 'income' ? '#16A34A' : '#DC2626',
+                  },
                 ]}
                 onPress={() => void handleSaveCashFlow()}
               >
-                <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>সেভ করুন</Text>
+                <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>
+                  সেভ করুন
+                </Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -1327,7 +1266,7 @@ export default function WelfareScreen() {
               style={styles.modalInput}
               value={loanDateGiven}
               onChangeText={setLoanDateGiven}
-              placeholder="23/11/2026"
+              placeholder="29/11/2026"
             />
 
             <Text style={styles.inputLabel}>ধারের পরিমাণ (Tk.)</Text>
@@ -1358,7 +1297,9 @@ export default function WelfareScreen() {
                 style={[styles.modalBtn, { backgroundColor: '#2563EB' }]}
                 onPress={() => void handleAddLoan()}
               >
-                <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>ধার সেভ করুন</Text>
+                <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>
+                  ধার সেভ করুন
+                </Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -1381,7 +1322,7 @@ export default function WelfareScreen() {
               style={styles.modalInput}
               value={repayDate}
               onChangeText={setRepayDate}
-              placeholder="23/11/2026"
+              placeholder="29/11/2026"
             />
 
             <Text style={styles.inputLabel}>কত টাকা ফেরত দিল? (Tk.)</Text>
@@ -1413,7 +1354,9 @@ export default function WelfareScreen() {
                 style={[styles.modalBtn, { backgroundColor: '#16A34A' }]}
                 onPress={() => void handleSaveRepayment()}
               >
-                <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>ফেরত সেভ করুন</Text>
+                <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>
+                  ফেরত সেভ করুন
+                </Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -1507,48 +1450,53 @@ const styles = StyleSheet.create({
   },
   contentContainer: {
     padding: 10,
-    gap: 10,
+    gap: 14,
     paddingBottom: 28,
   },
-  primaryActionBtn: {
+  responsiveSection: {
+    width: '100%',
+    gap: 8,
+  },
+  tableTopHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+  },
+  loanTitleBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
     gap: 6,
-    paddingVertical: 11,
-    borderRadius: 9,
   },
-  primaryActionText: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '700',
+  loanCenterDueText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#B91C1C',
+    textAlign: 'center',
   },
-  sectionCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 10,
-    padding: 12,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  sectionTitle: {
+  tableHeading: {
     fontSize: 13.5,
     fontWeight: '700',
     color: '#0F172A',
-    marginBottom: 8,
   },
-  emptyHint: {
-    fontSize: 12,
-    color: '#64748B',
-    paddingVertical: 6,
+  headerPlusBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  tableBox: {
+  responsiveTable: {
+    width: '100%',
     borderWidth: 1,
     borderColor: '#CBD5E1',
     borderRadius: 8,
     overflow: 'hidden',
     backgroundColor: '#FFFFFF',
   },
-  tableRow: {
+  flexRow: {
     flexDirection: 'row',
     alignItems: 'center',
     minHeight: 40,
@@ -1562,43 +1510,42 @@ const styles = StyleSheet.create({
   tableZebraRow: {
     backgroundColor: '#F8FAFC',
   },
-  tableCell: {
-    paddingHorizontal: 8,
+  flexCell: {
+    paddingHorizontal: 6,
     paddingVertical: 6,
     justifyContent: 'center',
     borderRightWidth: 1,
     borderRightColor: '#E2E8F0',
   },
-  colDate: {
-    width: 96,
+  flexGrow: {
+    flex: 1,
+    minWidth: 70,
   },
-  colMonth: {
-    width: 145,
+  wDate: {
+    width: 86,
   },
-  colParty: {
-    width: 170,
+  wAmt: {
+    width: 84,
   },
-  colBorrower: {
-    width: 140,
+  wSmallAmt: {
+    width: 72,
   },
-  colAmount: {
-    width: 105,
+  wDeleteCol: {
+    width: 46,
+    borderRightWidth: 0,
   },
-  colLoanNum: {
-    width: 92,
-  },
-  colRepayAction: {
-    width: 68,
-  },
-  colArrow: {
-    width: 62,
-  },
-  colActionSmall: {
-    width: 54,
+  wCleanActionCol: {
+    width: 58,
     borderRightWidth: 0,
   },
   centerCell: {
     alignItems: 'center',
+  },
+  emptyHint: {
+    fontSize: 12,
+    color: '#64748B',
+    paddingVertical: 12,
+    paddingHorizontal: 10,
   },
   tableHeaderText: {
     fontSize: 11,
@@ -1607,21 +1554,21 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   tableCellText: {
-    fontSize: 11.5,
+    fontSize: 11,
     color: '#0F172A',
   },
   tableCellBold: {
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: '700',
     color: '#0F172A',
   },
   tableSubText: {
-    fontSize: 10,
+    fontSize: 9.5,
     color: '#64748B',
     marginTop: 1,
   },
   tableCellNum: {
-    fontSize: 11.5,
+    fontSize: 11,
     fontWeight: '800',
     textAlign: 'right',
   },
@@ -1630,98 +1577,88 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 5,
     borderRadius: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   inlineRepayBtnText: {
     color: '#FFFFFF',
     fontSize: 11,
     fontWeight: '700',
   },
-  paidBadgeText: {
-    fontSize: 10.5,
-    fontWeight: '700',
-    color: '#15803D',
-  },
-  arrowToggleBtn: {
+  historyChipBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    gap: 2,
+    alignSelf: 'flex-start',
+    gap: 3,
+    marginTop: 4,
     paddingHorizontal: 6,
-    paddingVertical: 4,
-    borderRadius: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
     backgroundColor: '#EFF6FF',
     borderWidth: 1,
     borderColor: '#BFDBFE',
   },
-  arrowCountText: {
-    fontSize: 11,
-    fontWeight: '800',
+  historyChipText: {
+    fontSize: 10,
+    fontWeight: '700',
     color: '#1E3A8A',
-  },
-  dashText: {
-    fontSize: 12,
-    color: '#94A3B8',
-    textAlign: 'center',
   },
   expandedRepayContainer: {
     backgroundColor: '#F0FDF4',
-    padding: 8,
+    padding: 6,
     borderBottomWidth: 1,
     borderBottomColor: '#BBF7D0',
   },
   expandedRepayHeading: {
-    fontSize: 11.5,
+    fontSize: 11,
     fontWeight: '700',
     color: '#14532D',
-    marginBottom: 6,
-  },
-  subTableRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: 34,
-    backgroundColor: '#FFFFFF',
-    borderBottomWidth: 1,
-    borderBottomColor: '#DCFCE7',
+    marginBottom: 4,
   },
   subTableHeader: {
     backgroundColor: '#166534',
+    minHeight: 32,
   },
   subCell: {
-    paddingHorizontal: 6,
+    paddingHorizontal: 5,
     paddingVertical: 4,
     justifyContent: 'center',
+    borderRightWidth: 1,
+    borderRightColor: '#DCFCE7',
   },
   subHeaderText: {
-    fontSize: 10.5,
+    fontSize: 10,
     fontWeight: '700',
     color: '#FFFFFF',
     textAlign: 'center',
   },
   deleteBtnSmall: {
-    padding: 5,
+    padding: 4,
     borderRadius: 6,
     backgroundColor: '#FEF2F2',
   },
-  loanTotalBanner: {
-    backgroundColor: '#FFFBEB',
-    borderWidth: 1,
-    borderColor: '#F59E0B',
-    borderRadius: 10,
-    padding: 12,
+  bottomExpandBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    backgroundColor: '#EFF6FF',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
-  loanBannerTitle: {
+  bottomExpandText: {
     fontSize: 12.5,
     fontWeight: '700',
-    color: '#92400E',
-    flex: 1,
+    color: '#1E3A8A',
   },
-  loanBannerAmount: {
-    fontSize: 15,
-    fontWeight: '800',
-    color: '#B91C1C',
+  expandedGivenLoansBox: {
+    marginTop: 6,
+    gap: 6,
+  },
+  givenLoansHeading: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: '#0F172A',
+    paddingHorizontal: 2,
   },
   strictDangerBox: {
     backgroundColor: '#FEF2F2',

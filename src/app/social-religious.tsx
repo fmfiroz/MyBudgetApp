@@ -19,10 +19,8 @@ import {
 import {
   RELIGION_OPTIONS,
   ReligionType,
-  SOCIAL_WORK_OPTIONS,
   SocialReligiousSheetData,
   createInitialEntries,
-  getColumnsForReligion,
 } from '../constants/socialReligiousConfig';
 import { saveLocalData } from '../utils/firebaseSync';
 
@@ -37,6 +35,7 @@ interface SheetColumnDef {
   orderIndex: number;
   type: 'date' | 'checkbox' | 'number' | 'text' | 'social_dropdown';
   isEnabled: boolean;
+  isExtraTogglable?: boolean;
   maxValue?: number;
 }
 
@@ -52,6 +51,12 @@ interface KormiTargetItem {
   id: string;
   serial: number;
   name: string;
+}
+
+interface SelectedSocialWorkItem {
+  name: string;
+  count?: string;
+  customText?: string;
 }
 
 const BANGLA_MONTHS = [
@@ -98,50 +103,173 @@ const formatBanglaMonthYear = (monthKey: string) => {
   return `${BANGLA_MONTHS[monthIdx]} ${toBanglaDigits(yearNum)}`;
 };
 
-const FIXED_CORE_IDS = new Set([
-  'date',
-  'quran_study',
-  'hadith_study',
-  'islamic_literature',
-  'jamat_salah',
-  'social_work',
-  'report_kept',
-  'self_criticism',
-  'meeting_participation',
-  'time_spent',
-  'comment',
-]);
-
-const EXTRA_TOGGLABLE_COLUMNS: SheetColumnDef[] = [
-  {
-    id: 'dawati_target',
-    label: 'দাওয়াতি টার্গেট',
-    orderIndex: 50,
-    type: 'number',
-    isEnabled: false,
-  },
-  {
-    id: 'kormi_target',
-    label: 'কর্মী টার্গেট',
-    orderIndex: 51,
-    type: 'number',
-    isEnabled: false,
-  },
-  {
-    id: 'kormi_contact',
-    label: 'কর্মী যোগাযোগ',
-    orderIndex: 52,
-    type: 'number',
-    isEnabled: false,
-  },
-  {
-    id: 'book_distribution',
-    label: 'বই বিতরণ',
-    orderIndex: 53,
-    type: 'number',
-    isEnabled: false,
-  },
+const UPDATED_SOCIAL_WORK_OPTIONS: string[] = [
+  'ছোট-ছোট উন্নয়নমূলক কাজ',
+  'সামাজিক অনুষ্ঠানে অশংগ্রহণ (সংখ্যা)',
+  'সহায়তা প্রদান (কতজনকে)',
+  'সামাজিক বিরোধ মীমাংসা',
+  'মানবিক সহায়তা প্রদান (কতজনকে)',
+  'কর্জে হাসানা প্রদান (কতজনকে)',
+  'পরিষ্কার-পরিচ্ছন্নতা',
+  'মশক নিধন অভিযান',
+  'রোগীর পরিচর্যা (কতজনকে)',
+  'চিকিৎসা সহায়তা প্রদান (কতজনকে)',
+  'স্বেচ্ছায় রক্ত দান (কতজনকে)',
+  'নবজাতককে গিফ্ট প্রদান (কতজনকে)',
+  'ভ্রাম্যমান স্কুল/মক্তব চালু',
+  'টেকনিক্যাল সেবা প্রদান (কতজনকে)',
+  'অনলাইনের মাধ্যমে সেবা প্রদান (কতজনকে)',
+  'বৃক্ষরোপন (কতটি)',
+  'জনসচেতনতামূলক প্রোগ্রাম (কতটি)',
+  'ত্রাণ বিতরণ (কতজনকে)',
+  'ভিন্নধর্মাবলম্বীদের সেবা প্রদান (কতজনকে)',
+  'মাইয়্যেতের গোসল (কতজনকে)',
+  'জানাযায় অংশগ্রহণ',
+  'স্বল্প পুঁজিতে কর্মসংস্থানের সহায়তা (কতজনকে)',
+  'অন্যান্য...................',
 ];
+
+const hasCountPrompt = (workLabel: string) =>
+  workLabel.includes('(কতজনকে)') ||
+  workLabel.includes('(সংখ্যা)') ||
+  workLabel.includes('(কতটি)');
+
+const isOtherOption = (workLabel: string) => workLabel.startsWith('অন্যান্য');
+
+const getOrderedColumnsForReligion = (
+  religion: ReligionType
+): SheetColumnDef[] => {
+  const study1Label =
+    religion === 'islam'
+      ? 'কুরআন অধ্যয়ন'
+      : religion === 'hindu'
+        ? 'গীতা/ধর্মগ্রন্থ অধ্যয়ন'
+        : religion === 'christian'
+          ? 'বাইবেল অধ্যয়ন'
+          : religion === 'buddhist'
+            ? 'ত্রিপিটক অধ্যয়ন'
+            : 'ধর্মীয় গ্রন্থ অধ্যয়ন';
+
+  const study2Label =
+    religion === 'islam' ? 'হাদিস অধ্যয়ন' : 'ধর্মীয় বাণী অধ্যয়ন';
+
+  const study3Label =
+    religion === 'islam' ? 'ইসলামী সাহিত্য অধ্যয়ন' : 'ধর্মীয় সাহিত্য অধ্যয়ন';
+
+  const prayerLabel =
+    religion === 'islam'
+      ? 'জামায়াতে নামাজ'
+      : religion === 'hindu'
+        ? 'প্রার্থনা / পূজা'
+        : 'প্রার্থনা / উপাসনা';
+
+  return [
+    { id: 'date', label: 'তারিখ', orderIndex: 1, type: 'date', isEnabled: true },
+    {
+      id: 'quran_study',
+      label: study1Label,
+      orderIndex: 2,
+      type: 'checkbox',
+      isEnabled: true,
+    },
+    {
+      id: 'hadith_study',
+      label: study2Label,
+      orderIndex: 3,
+      type: 'number',
+      isEnabled: true,
+    },
+    {
+      id: 'islamic_literature',
+      label: study3Label,
+      orderIndex: 4,
+      type: 'number',
+      isEnabled: true,
+    },
+    {
+      id: 'jamat_salah',
+      label: prayerLabel,
+      orderIndex: 5,
+      type: 'number',
+      isEnabled: true,
+      maxValue: religion === 'islam' ? 5 : undefined,
+    },
+    {
+      id: 'dawati_target',
+      label: 'দাওয়াতি টার্গেট',
+      orderIndex: 6,
+      type: 'number',
+      isEnabled: false,
+      isExtraTogglable: true,
+    },
+    {
+      id: 'kormi_target',
+      label: 'কর্মী টার্গেট',
+      orderIndex: 7,
+      type: 'number',
+      isEnabled: false,
+      isExtraTogglable: true,
+    },
+    {
+      id: 'kormi_contact',
+      label: 'কর্মী যোগাযোগ',
+      orderIndex: 8,
+      type: 'number',
+      isEnabled: false,
+      isExtraTogglable: true,
+    },
+    {
+      id: 'book_distribution',
+      label: 'বই বিলি',
+      orderIndex: 9,
+      type: 'number',
+      isEnabled: false,
+      isExtraTogglable: true,
+    },
+    {
+      id: 'social_work',
+      label: 'সামাজিক কাজ',
+      orderIndex: 10,
+      type: 'social_dropdown',
+      isEnabled: true,
+    },
+    {
+      id: 'report_kept',
+      label: 'রিপোর্ট রাখা',
+      orderIndex: 11,
+      type: 'checkbox',
+      isEnabled: true,
+    },
+    {
+      id: 'self_criticism',
+      label: 'আত্মসমালোচনা',
+      orderIndex: 12,
+      type: 'checkbox',
+      isEnabled: true,
+    },
+    {
+      id: 'meeting_participation',
+      label: 'বৈঠক বা আলোচনায় অংশগ্রহণ',
+      orderIndex: 13,
+      type: 'checkbox',
+      isEnabled: true,
+    },
+    {
+      id: 'time_spent',
+      label: 'সময় দান',
+      orderIndex: 14,
+      type: 'number',
+      isEnabled: true,
+    },
+    {
+      id: 'comment',
+      label: 'মন্তব্য',
+      orderIndex: 15,
+      type: 'text',
+      isEnabled: true,
+    },
+  ];
+};
 
 const getTodayDateStr = () => {
   const now = new Date();
@@ -151,114 +279,63 @@ const getTodayDateStr = () => {
   return `${y}-${m}-${d}`;
 };
 
-const normalizeText = (s: string) => s.replace(/\s+/g, ' ').trim();
-
-const isJamatCol = (id: string, label: string) =>
-  id === 'jamat_salah' ||
-  id === 'jamat_namaz' ||
-  normalizeText(label).includes('জামায়াতে নামাজ');
-
-const isReportCol = (id: string, label: string) =>
-  id === 'report_kept' || normalizeText(label).includes('রিপোর্ট রাখা');
-
-const isMeetingCol = (id: string, label: string) =>
-  id === 'meeting' ||
-  id === 'meeting_participation' ||
-  normalizeText(label).includes('বৈঠক') ||
-  normalizeText(label).includes('আলোচনায় অংশগ্রহণ');
-
-const isFixedCoreColumn = (col: SheetColumnDef) => FIXED_CORE_IDS.has(col.id);
+const isJamatCol = (id: string) => id === 'jamat_salah' || id === 'jamat_namaz';
+const isReportCol = (id: string) => id === 'report_kept';
 
 const buildCleanColumns = (
   religion: ReligionType,
   savedCols?: any[]
 ): SheetColumnDef[] => {
-  const configCols = getColumnsForReligion(religion) || [];
-  const mergedSource = [...configCols, ...EXTRA_TOGGLABLE_COLUMNS];
-
-  const configByKey = new Map<string, any>();
-  mergedSource.forEach((c: any, idx: number) => {
-    const rawId = String(c.id || `col_${idx}`);
-    const rawLabel = normalizeText(String(c.label || 'কলাম'));
-    const canonId = isMeetingCol(rawId, rawLabel)
-      ? 'meeting_participation'
-      : isJamatCol(rawId, rawLabel)
-        ? 'jamat_salah'
-        : isReportCol(rawId, rawLabel)
-          ? 'report_kept'
-          : rawId;
-
-    if (!configByKey.has(canonId)) {
-      configByKey.set(canonId, {
-        ...c,
-        id: canonId,
-        label: isMeetingCol(rawId, rawLabel) ? 'আলোচনায় অংশগ্রহণ' : rawLabel,
-        orderIndex:
-          typeof c.orderIndex === 'number' ? c.orderIndex : idx + 1,
-      });
-    }
-  });
-
+  const baseCols = getOrderedColumnsForReligion(religion);
   const savedEnabledMap = new Map<string, boolean>();
-  if (Array.isArray(savedCols)) {
-    savedCols.forEach((sc: any, idx: number) => {
-      const rawId = String(sc.id || `col_${idx}`);
-      const rawLabel = normalizeText(String(sc.label || 'কলাম'));
-      const canonId = isMeetingCol(rawId, rawLabel)
-        ? 'meeting_participation'
-        : isJamatCol(rawId, rawLabel)
-          ? 'jamat_salah'
-          : isReportCol(rawId, rawLabel)
-            ? 'report_kept'
-            : rawId;
 
-      if (!savedEnabledMap.has(canonId)) {
-        savedEnabledMap.set(canonId, Boolean(sc.isEnabled));
+  if (Array.isArray(savedCols)) {
+    savedCols.forEach((sc: any) => {
+      if (sc?.id) {
+        const mappedId =
+          sc.id === 'meeting'
+            ? 'meeting_participation'
+            : sc.id === 'jamat_namaz'
+              ? 'jamat_salah'
+              : sc.id === 'boi_bitoron'
+                ? 'book_distribution'
+                : String(sc.id);
+        savedEnabledMap.set(mappedId, Boolean(sc.isEnabled));
       }
     });
   }
 
-  const finalCols: SheetColumnDef[] = [];
-  configByKey.forEach((cfg, canonId) => {
-    const isFixed = FIXED_CORE_IDS.has(canonId);
-    const enabled = isFixed
-      ? true
-      : savedEnabledMap.has(canonId)
-        ? Boolean(savedEnabledMap.get(canonId))
-        : Boolean(cfg.isEnabled);
-
-    finalCols.push({
-      id: canonId,
-      label: cfg.label,
-      orderIndex: cfg.orderIndex,
-      type: cfg.type || 'checkbox',
-      isEnabled: enabled,
-      maxValue: isJamatCol(canonId, cfg.label) ? 5 : cfg.maxValue,
-    });
-  });
-
-  if (!finalCols.some((c) => c.id === 'date')) {
-    finalCols.unshift({
-      id: 'date',
-      label: 'তারিখ',
-      orderIndex: 0,
-      type: 'date',
-      isEnabled: true,
-    });
-  }
-
-  return finalCols.sort((a, b) => a.orderIndex - b.orderIndex);
+  return baseCols
+    .map((col) => {
+      if (!col.isExtraTogglable) {
+        return { ...col, isEnabled: true };
+      }
+      return {
+        ...col,
+        isEnabled: savedEnabledMap.has(col.id)
+          ? Boolean(savedEnabledMap.get(col.id))
+          : false,
+      };
+    })
+    .sort((a, b) => a.orderIndex - b.orderIndex);
 };
 
 const hasAnyEntryInRow = (
   values: Record<string, any>,
-  cols: SheetColumnDef[]
+  cols: SheetColumnDef[],
+  socialWorkType?: string
 ): boolean => {
   return cols.some((col) => {
-    if (col.type === 'date' || isReportCol(col.id, col.label)) return false;
+    if (col.type === 'date' || isReportCol(col.id)) return false;
     const v = values?.[col.id];
-    if (col.type === 'checkbox' || col.type === 'social_dropdown') {
+    if (col.type === 'checkbox') {
       return v === true;
+    }
+    if (col.type === 'social_dropdown') {
+      return (
+        v === true ||
+        (typeof socialWorkType === 'string' && socialWorkType.trim().length > 0)
+      );
     }
     if (col.type === 'number') {
       const n = Number(v);
@@ -275,19 +352,79 @@ const applyAutoReportCheck = (
   entries: SocialReligiousSheetData['entries'],
   cols: SheetColumnDef[]
 ) => {
-  const reportColumn = cols.find((c) => c.isEnabled && isReportCol(c.id, c.label));
+  const reportColumn = cols.find((c) => c.isEnabled && isReportCol(c.id));
   if (!reportColumn) return entries;
 
   return entries.map((entry) => {
     const nextValues = { ...(entry.values || {}) };
-    if (hasAnyEntryInRow(nextValues, cols)) {
-      nextValues[reportColumn.id] = true;
-    }
+    nextValues[reportColumn.id] = hasAnyEntryInRow(
+      nextValues,
+      cols,
+      entry.socialWorkType
+    );
     return {
       ...entry,
       values: nextValues,
     };
   });
+};
+
+const parseSocialWorkString = (
+  raw?: string
+): Record<string, SelectedSocialWorkItem> => {
+  const map: Record<string, SelectedSocialWorkItem> = {};
+  if (!raw || !raw.trim()) return map;
+
+  const parts = raw
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  parts.forEach((part) => {
+    if (part.startsWith('অন্যান্য:')) {
+      const otherOpt =
+        UPDATED_SOCIAL_WORK_OPTIONS.find((o) => isOtherOption(o)) ||
+        'অন্যান্য...................';
+      map[otherOpt] = {
+        name: otherOpt,
+        customText: part.replace(/^অন্যান্য:\s*/, '').trim(),
+      };
+      return;
+    }
+
+    const matchWithVal = part.match(/^(.+?)\s*\[(.+?)\]$/);
+    if (matchWithVal) {
+      const baseName = matchWithVal[1].trim();
+      const valStr = matchWithVal[2].trim();
+      map[baseName] = { name: baseName, count: valStr };
+      return;
+    }
+
+    map[part] = { name: part };
+  });
+
+  return map;
+};
+
+const serializeSocialWorkItems = (
+  selectedMap: Record<string, SelectedSocialWorkItem>
+): string | undefined => {
+  const list = Object.values(selectedMap);
+  if (list.length === 0) return undefined;
+
+  const formatted = list.map((item) => {
+    if (isOtherOption(item.name)) {
+      const custom = (item.customText || '').trim();
+      return custom ? `অন্যান্য: ${custom}` : 'অন্যান্য';
+    }
+    if (hasCountPrompt(item.name)) {
+      const cnt = (item.count || '').trim();
+      return cnt ? `${item.name} [${cnt}]` : item.name;
+    }
+    return item.name;
+  });
+
+  return formatted.join(', ');
 };
 
 export default function SocialReligiousPage({
@@ -307,6 +444,7 @@ export default function SocialReligiousPage({
   const [sheetData, setSheetData] = useState<SocialReligiousSheetData | null>(
     null
   );
+  const [savedReligion, setSavedReligion] = useState<ReligionType | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [sharingPdf, setSharingPdf] = useState<boolean>(false);
 
@@ -320,12 +458,30 @@ export default function SocialReligiousPage({
   const [addTargetModalType, setAddTargetModalType] = useState<
     'dawati' | 'kormi' | null
   >(null);
+
+  // Multiple Social Work Selection State
   const [socialDropdownModal, setSocialDropdownModal] = useState<{
     visible: boolean;
     day: number | null;
   }>({
     visible: false,
     day: null,
+  });
+  const [selectedSocialMap, setSelectedSocialMap] = useState<
+    Record<string, SelectedSocialWorkItem>
+  >({});
+
+  // Single Cell Quick Edit Modal
+  const [quickCellModal, setQuickCellModal] = useState<{
+    visible: boolean;
+    day: number | null;
+    col: SheetColumnDef | null;
+    value: string;
+  }>({
+    visible: false,
+    day: null,
+    col: null,
+    value: '',
   });
 
   // Date Picker Modal State
@@ -334,7 +490,7 @@ export default function SocialReligiousPage({
   >(null);
   const [pickerYear, setPickerYear] = useState<number>(2026);
   const [pickerMonth, setPickerMonth] = useState<number>(11);
-  const [pickerDay, setPickerDay] = useState<number>(26);
+  const [pickerDay, setPickerDay] = useState<number>(29);
 
   // Row Edit Modal State
   const [editingDay, setEditingDay] = useState<number | null>(null);
@@ -345,7 +501,7 @@ export default function SocialReligiousPage({
     string | undefined
   >(undefined);
 
-  // Target Input States (default current date)
+  // Target Input States
   const [dawatiName, setDawatiName] = useState('');
   const [dawatiAddedDate, setDawatiAddedDate] = useState(() =>
     getTodayDateStr()
@@ -355,10 +511,36 @@ export default function SocialReligiousPage({
   );
   const [kormiName, setKormiName] = useState('');
 
-  const storageKey = `@MyBudgetApp_SocialReligious_${userId || 'guest'}_${activeMonthKey}`;
+  const userSuffix = userId || 'guest';
+  const monthStoragePrefix = `@MyBudgetApp_SocialReligious_${userSuffix}_`;
+  const storageKey = `${monthStoragePrefix}${activeMonthKey}`;
+  const globalReligionKey = `@MyBudgetApp_SocialReligious_DefaultReligion_${userSuffix}`;
+
   const formattedBanglaMonthYear = useMemo(
     () => formatBanglaMonthYear(activeMonthKey),
     [activeMonthKey]
+  );
+
+  const createSheetForMonth = useCallback(
+    (monthKey: string, religion: ReligionType): SocialReligiousSheetData => {
+      const [yearStr, monthStr] = monthKey.split('-');
+      const daysInMonth =
+        new Date(Number(yearStr), Number(monthStr), 0).getDate() || 30;
+      const cols = buildCleanColumns(religion);
+      const entries = createInitialEntries(daysInMonth, cols as any);
+
+      return {
+        monthKey,
+        religion,
+        columns: cols as any,
+        entries,
+        isDawatiListVisible: false,
+        dawatiTargets: [],
+        isKormiListVisible: false,
+        kormiTargets: [],
+      };
+    },
+    []
   );
 
   const loadSheetData = useCallback(
@@ -367,21 +549,41 @@ export default function SocialReligiousPage({
         if (!isMountedRef || isMountedRef.current) {
           setLoading(true);
         }
-        const localData = await AsyncStorage.getItem(storageKey);
+
+        const [localData, storedGlobalReligion] = await Promise.all([
+          AsyncStorage.getItem(storageKey),
+          AsyncStorage.getItem(globalReligionKey),
+        ]);
+
         if (isMountedRef && !isMountedRef.current) return;
+
+        const defaultRel =
+          (storedGlobalReligion as ReligionType | null) || null;
+        setSavedReligion(defaultRel);
 
         if (localData) {
           const parsed = JSON.parse(localData) as SocialReligiousSheetData;
-          const cols = buildCleanColumns(
-            parsed.religion || 'islam',
-            parsed.columns || []
-          );
+          const activeRel = parsed.religion || defaultRel || 'islam';
+          if (!defaultRel && parsed.religion) {
+            setSavedReligion(parsed.religion);
+            await AsyncStorage.setItem(globalReligionKey, parsed.religion);
+          }
+
+          const cols = buildCleanColumns(activeRel, parsed.columns || []);
           const entries = applyAutoReportCheck(parsed.entries || [], cols);
           setSheetData({
             ...parsed,
+            religion: activeRel,
             columns: cols as any,
             entries,
           });
+        } else if (defaultRel) {
+          const autoCreatedSheet = createSheetForMonth(
+            activeMonthKey,
+            defaultRel
+          );
+          setSheetData(autoCreatedSheet);
+          await saveLocalData(storageKey, autoCreatedSheet);
         } else {
           setSheetData(null);
         }
@@ -393,7 +595,7 @@ export default function SocialReligiousPage({
         }
       }
     },
-    [storageKey]
+    [storageKey, globalReligionKey, activeMonthKey, createSheetForMonth]
   );
 
   useEffect(() => {
@@ -420,35 +622,59 @@ export default function SocialReligiousPage({
     [storageKey]
   );
 
-  const handleSelectReligion = (religion: ReligionType) => {
-    const [yearStr, monthStr] = activeMonthKey.split('-');
-    const daysInMonth =
-      new Date(Number(yearStr), Number(monthStr), 0).getDate() || 30;
-    const cols = buildCleanColumns(religion);
-    const entries = createInitialEntries(daysInMonth, cols as any);
+  const handleSelectReligion = async (religion: ReligionType) => {
+    try {
+      await AsyncStorage.setItem(globalReligionKey, religion);
+      setSavedReligion(religion);
 
-    const newSheet: SocialReligiousSheetData = {
-      monthKey: activeMonthKey,
-      religion,
-      columns: cols as any,
-      entries,
-      isDawatiListVisible: false,
-      dawatiTargets: [],
-      isKormiListVisible: false,
-      kormiTargets: [],
-    };
+      if (sheetData) {
+        const cols = buildCleanColumns(religion, sheetData.columns || []);
+        const entries = applyAutoReportCheck(sheetData.entries || [], cols);
+        await saveSheetData({
+          ...sheetData,
+          religion,
+          columns: cols as any,
+          entries,
+        });
+      } else {
+        const newSheet = createSheetForMonth(activeMonthKey, religion);
+        await saveSheetData(newSheet);
+      }
 
-    void saveSheetData(newSheet);
-    setReligionModalVisible(false);
+      const allKeys = await AsyncStorage.getAllKeys();
+      const futureKeys = allKeys.filter((k) => {
+        if (!k.startsWith(monthStoragePrefix)) return false;
+        const mKey = k.slice(monthStoragePrefix.length);
+        return /^\d{4}-\d{2}$/.test(mKey) && mKey > activeMonthKey;
+      });
+
+      for (const fKey of futureKeys) {
+        const raw = await AsyncStorage.getItem(fKey);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw) as SocialReligiousSheetData;
+        const fCols = buildCleanColumns(religion, parsed.columns || []);
+        const fEntries = applyAutoReportCheck(parsed.entries || [], fCols);
+        await saveLocalData(fKey, {
+          ...parsed,
+          religion,
+          columns: fCols as any,
+          entries: fEntries,
+        });
+      }
+    } catch (error) {
+      console.error('Error selecting religion:', error);
+    } finally {
+      setReligionModalVisible(false);
+    }
   };
 
   const allNormalizedColumns = useMemo<SheetColumnDef[]>(() => {
     if (!sheetData) return [];
     return buildCleanColumns(
-      sheetData.religion || 'islam',
+      sheetData.religion || savedReligion || 'islam',
       sheetData.columns || []
     );
-  }, [sheetData]);
+  }, [sheetData, savedReligion]);
 
   const activeColumns = useMemo<SheetColumnDef[]>(() => {
     return allNormalizedColumns
@@ -458,14 +684,14 @@ export default function SocialReligiousPage({
 
   const configurableExtraColumns = useMemo<SheetColumnDef[]>(() => {
     return allNormalizedColumns
-      .filter((col) => !isFixedCoreColumn(col))
+      .filter((col) => col.isExtraTogglable)
       .sort((a, b) => a.orderIndex - b.orderIndex);
   }, [allNormalizedColumns]);
 
   const handleToggleExtraColumnFromSettings = (colId: string) => {
     if (!sheetData) return;
     const target = allNormalizedColumns.find((c) => c.id === colId);
-    if (!target || isFixedCoreColumn(target)) return;
+    if (!target || !target.isExtraTogglable) return;
 
     const updatedCols = allNormalizedColumns
       .map((col) =>
@@ -473,7 +699,12 @@ export default function SocialReligiousPage({
       )
       .sort((a, b) => a.orderIndex - b.orderIndex);
 
-    void saveSheetData({ ...sheetData, columns: updatedCols as any });
+    const updatedEntries = applyAutoReportCheck(sheetData.entries, updatedCols);
+    void saveSheetData({
+      ...sheetData,
+      columns: updatedCols as any,
+      entries: updatedEntries,
+    });
   };
 
   const handleToggleDawatiTableSetting = () => {
@@ -546,12 +777,14 @@ export default function SocialReligiousPage({
     value: boolean | number | string | null
   ) => {
     if (!sheetData) return;
-    const reportColumn = activeColumns.find((c) =>
-      isReportCol(c.id, c.label)
-    );
+    const reportColumn = activeColumns.find((c) => isReportCol(c.id));
 
     let normalizedValue = value;
-    if (isJamatCol(colId, '') && typeof value === 'number') {
+    if (
+      isJamatCol(colId) &&
+      sheetData.religion === 'islam' &&
+      typeof value === 'number'
+    ) {
       normalizedValue = Math.max(0, Math.min(5, Math.floor(value)));
     }
 
@@ -566,16 +799,16 @@ export default function SocialReligiousPage({
       const nextSocialType =
         colId === 'social_work'
           ? normalizedValue === true
-            ? entry.socialWorkType || SOCIAL_WORK_OPTIONS[0]
+            ? entry.socialWorkType || UPDATED_SOCIAL_WORK_OPTIONS[0]
             : undefined
           : entry.socialWorkType;
 
-      if (
-        reportColumn &&
-        colId !== reportColumn.id &&
-        hasAnyEntryInRow(nextValues, activeColumns)
-      ) {
-        nextValues[reportColumn.id] = true;
+      if (reportColumn && !isReportCol(colId)) {
+        nextValues[reportColumn.id] = hasAnyEntryInRow(
+          nextValues,
+          activeColumns,
+          nextSocialType
+        );
       }
 
       return {
@@ -587,36 +820,108 @@ export default function SocialReligiousPage({
     void saveSheetData({ ...sheetData, entries: updatedEntries });
   };
 
-  const handleSelectSocialWork = (workName: string | null) => {
+  const openSocialWorkModalForDay = (day: number) => {
+    if (!sheetData) return;
+    const entry = sheetData.entries.find((e) => e.day === day);
+    const parsedMap = parseSocialWorkString(entry?.socialWorkType);
+    setSelectedSocialMap(parsedMap);
+    setSocialDropdownModal({ visible: true, day });
+  };
+
+  const toggleSocialWorkOption = (workName: string) => {
+    setSelectedSocialMap((prev) => {
+      const next = { ...prev };
+      if (next[workName]) {
+        delete next[workName];
+      } else {
+        next[workName] = { name: workName, count: '', customText: '' };
+      }
+      return next;
+    });
+  };
+
+  const updateSocialWorkExtraField = (
+    workName: string,
+    field: 'count' | 'customText',
+    val: string
+  ) => {
+    setSelectedSocialMap((prev) => {
+      if (!prev[workName]) return prev;
+      return {
+        ...prev,
+        [workName]: {
+          ...prev[workName],
+          [field]: val,
+        },
+      };
+    });
+  };
+
+  const handleSaveMultipleSocialWorks = () => {
     if (!sheetData || socialDropdownModal.day === null) return;
     const targetDay = socialDropdownModal.day;
-    const reportColumn = activeColumns.find((c) =>
-      isReportCol(c.id, c.label)
-    );
+    const serialized = serializeSocialWorkItems(selectedSocialMap);
+    const reportColumn = activeColumns.find((c) => isReportCol(c.id));
 
     const updatedEntries = sheetData.entries.map((entry) => {
-      if (entry.day === targetDay) {
-        const nextValues: Record<string, any> = {
-          ...entry.values,
-          social_work: Boolean(workName),
-        };
-        if (
-          reportColumn &&
-          (workName || hasAnyEntryInRow(nextValues, activeColumns))
-        ) {
-          nextValues[reportColumn.id] = true;
-        }
-        return {
-          ...entry,
-          socialWorkType: workName || undefined,
-          values: nextValues,
-        };
+      if (entry.day !== targetDay) return entry;
+      const nextValues: Record<string, any> = {
+        ...entry.values,
+        social_work: Boolean(serialized),
+      };
+      if (reportColumn) {
+        nextValues[reportColumn.id] = hasAnyEntryInRow(
+          nextValues,
+          activeColumns,
+          serialized
+        );
       }
-      return entry;
+      return {
+        ...entry,
+        socialWorkType: serialized,
+        values: nextValues,
+      };
     });
 
     void saveSheetData({ ...sheetData, entries: updatedEntries });
     setSocialDropdownModal({ visible: false, day: null });
+  };
+
+  const openQuickCellEditor = (day: number, col: SheetColumnDef) => {
+    if (!sheetData) return;
+    const entry = sheetData.entries.find((e) => e.day === day);
+    const currentVal = entry?.values?.[col.id];
+    setQuickCellModal({
+      visible: true,
+      day,
+      col,
+      value:
+        currentVal !== null && currentVal !== undefined
+          ? String(currentVal)
+          : '',
+    });
+  };
+
+  const handleSaveQuickCell = () => {
+    if (!quickCellModal.col || quickCellModal.day === null) return;
+    const { day, col, value } = quickCellModal;
+
+    if (col.type === 'number') {
+      const cleaned = value.replace(/[^0-9]/g, '');
+      if (cleaned === '') {
+        handleUpdateCell(day, col.id, null);
+      } else {
+        let num = Number(cleaned);
+        if (isJamatCol(col.id) && sheetData?.religion === 'islam') {
+          if (num > 5) return;
+        }
+        handleUpdateCell(day, col.id, num);
+      }
+    } else {
+      handleUpdateCell(day, col.id, value);
+    }
+
+    setQuickCellModal({ visible: false, day: null, col: null, value: '' });
   };
 
   const handleOpenEditRow = (day: number) => {
@@ -630,23 +935,29 @@ export default function SocialReligiousPage({
 
   const handleSaveEditRow = () => {
     if (!sheetData || editingDay === null) return;
-    const reportColumn = activeColumns.find((c) =>
-      isReportCol(c.id, c.label)
-    );
+    const reportColumn = activeColumns.find((c) => isReportCol(c.id));
     const nextValues = { ...editDraftValues };
+    const trimmedSocial = (editDraftSocialType || '').trim();
+    const finalSocialType =
+      nextValues.social_work === true && trimmedSocial.length > 0
+        ? trimmedSocial
+        : undefined;
 
-    if (reportColumn && hasAnyEntryInRow(nextValues, activeColumns)) {
-      nextValues[reportColumn.id] = true;
+    nextValues.social_work = Boolean(finalSocialType);
+
+    if (reportColumn) {
+      nextValues[reportColumn.id] = hasAnyEntryInRow(
+        nextValues,
+        activeColumns,
+        finalSocialType
+      );
     }
 
     const updatedEntries = sheetData.entries.map((entry) => {
       if (entry.day !== editingDay) return entry;
       return {
         ...entry,
-        socialWorkType:
-          nextValues.social_work === true
-            ? editDraftSocialType || SOCIAL_WORK_OPTIONS[0]
-            : undefined,
+        socialWorkType: finalSocialType,
         values: nextValues,
       };
     });
@@ -661,9 +972,12 @@ export default function SocialReligiousPage({
       return false;
     }
     const today = getTodayDateStr();
-    const currentList = (sheetData.dawatiTargets || []) as DawatiTargetItem[];
+    const currentList = Array.isArray(sheetData.dawatiTargets)
+      ? (sheetData.dawatiTargets as DawatiTargetItem[])
+      : [];
+    const nextId = `dawati_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const newTarget: DawatiTargetItem = {
-      id: Date.now().toString(),
+      id: nextId,
       serial: currentList.length + 1,
       name: dawatiName.trim(),
       targetAddedDate: dawatiAddedDate.trim() || today,
@@ -679,26 +993,53 @@ export default function SocialReligiousPage({
     return true;
   };
 
-  const confirmAndRemoveDawatiTarget = (item: DawatiTargetItem) => {
+  // ২-ধাপে কঠোর ও নির্ভরযোগ্য ডিলিট লজিক: দাওয়াতি টার্গেট তালিকা
+  const executeDawatiDelete = (targetIndex: number) => {
+    if (!sheetData) return;
+    const currentList = Array.isArray(sheetData.dawatiTargets)
+      ? [...(sheetData.dawatiTargets as DawatiTargetItem[])]
+      : [];
+    if (targetIndex < 0 || targetIndex >= currentList.length) return;
+
+    currentList.splice(targetIndex, 1);
+    const reindexed = currentList.map((row, rIdx) => ({
+      ...row,
+      id:
+        row.id && String(row.id).trim().length > 0
+          ? String(row.id)
+          : `dawati_${Date.now()}_${rIdx}`,
+      serial: rIdx + 1,
+    }));
+
+    void saveSheetData({
+      ...sheetData,
+      dawatiTargets: reindexed,
+    });
+  };
+
+  const confirmAndRemoveDawatiTarget = (item: DawatiTargetItem, idx: number) => {
     if (!sheetData) return;
     Alert.alert(
-      'নিশ্চিত ডিলিট করুন',
-      `"${item.name}" নামটি দাওয়াতি টার্গেট তালিকা থেকে স্থায়ীভাবে মুছে ফেলতে চান?`,
+      'স্থায়ীভাবে ডিলিট করবেন?',
+      `"${item.name}" নামটি দাওয়াতি টার্গেট তালিকা থেকে মুছে ফেলতে চান? এটি আর ফিরিয়ে আনা যাবে না।`,
       [
         { text: 'বাতিল', style: 'cancel' },
         {
           text: 'হ্যাঁ, ডিলিট করুন',
           style: 'destructive',
           onPress: () => {
-            const currentList = (sheetData.dawatiTargets ||
-              []) as DawatiTargetItem[];
-            const reindexed = currentList
-              .filter((row) => row.id !== item.id)
-              .map((row, idx) => ({ ...row, serial: idx + 1 }));
-            void saveSheetData({
-              ...sheetData,
-              dawatiTargets: reindexed,
-            });
+            Alert.alert(
+              'চূড়ান্ত নিশ্চিতকরণ',
+              `আপনি কি নিশ্চিতভাবে "${item.name}" (ক্রমিক #${idx + 1}) ডিলিট করতে চান?`,
+              [
+                { text: 'না, রাখুন', style: 'cancel' },
+                {
+                  text: 'স্থায়ীভাবে ডিলিট করুন',
+                  style: 'destructive',
+                  onPress: () => executeDawatiDelete(idx),
+                },
+              ]
+            );
           },
         },
       ]
@@ -710,9 +1051,12 @@ export default function SocialReligiousPage({
       Alert.alert('তথ্য অসম্পূর্ণ', 'অনুগ্রহ করে কর্মী টার্গেটের নাম লিখুন।');
       return false;
     }
-    const currentList = (sheetData.kormiTargets || []) as KormiTargetItem[];
+    const currentList = Array.isArray(sheetData.kormiTargets)
+      ? (sheetData.kormiTargets as KormiTargetItem[])
+      : [];
+    const nextId = `kormi_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const newTarget: KormiTargetItem = {
-      id: Date.now().toString(),
+      id: nextId,
       serial: currentList.length + 1,
       name: kormiName.trim(),
     };
@@ -724,26 +1068,53 @@ export default function SocialReligiousPage({
     return true;
   };
 
-  const confirmAndRemoveKormiTarget = (item: KormiTargetItem) => {
+  // ২-ধাপে কঠোর ও নির্ভরযোগ্য ডিলিট লজিক: কর্মী টার্গেট তালিকা
+  const executeKormiDelete = (targetIndex: number) => {
+    if (!sheetData) return;
+    const currentList = Array.isArray(sheetData.kormiTargets)
+      ? [...(sheetData.kormiTargets as KormiTargetItem[])]
+      : [];
+    if (targetIndex < 0 || targetIndex >= currentList.length) return;
+
+    currentList.splice(targetIndex, 1);
+    const reindexed = currentList.map((row, rIdx) => ({
+      ...row,
+      id:
+        row.id && String(row.id).trim().length > 0
+          ? String(row.id)
+          : `kormi_${Date.now()}_${rIdx}`,
+      serial: rIdx + 1,
+    }));
+
+    void saveSheetData({
+      ...sheetData,
+      kormiTargets: reindexed,
+    });
+  };
+
+  const confirmAndRemoveKormiTarget = (item: KormiTargetItem, idx: number) => {
     if (!sheetData) return;
     Alert.alert(
-      'নিশ্চিত ডিলিট করুন',
-      `"${item.name}" নামটি কর্মী টার্গেট তালিকা থেকে স্থায়ীভাবে মুছে ফেলতে চান?`,
+      'স্থায়ীভাবে ডিলিট করবেন?',
+      `"${item.name}" নামটি কর্মী টার্গেট তালিকা থেকে মুছে ফেলতে চান? এটি আর ফিরিয়ে আনা যাবে না।`,
       [
         { text: 'বাতিল', style: 'cancel' },
         {
           text: 'হ্যাঁ, ডিলিট করুন',
           style: 'destructive',
           onPress: () => {
-            const currentList = (sheetData.kormiTargets ||
-              []) as KormiTargetItem[];
-            const reindexed = currentList
-              .filter((row) => row.id !== item.id)
-              .map((row, idx) => ({ ...row, serial: idx + 1 }));
-            void saveSheetData({
-              ...sheetData,
-              kormiTargets: reindexed,
-            });
+            Alert.alert(
+              'চূড়ান্ত নিশ্চিতকরণ',
+              `আপনি কি নিশ্চিতভাবে "${item.name}" (সিরিয়াল #${idx + 1}) ডিলিট করতে চান?`,
+              [
+                { text: 'না, রাখুন', style: 'cancel' },
+                {
+                  text: 'স্থায়ীভাবে ডিলিট করুন',
+                  style: 'destructive',
+                  onPress: () => executeKormiDelete(idx),
+                },
+              ]
+            );
           },
         },
       ]
@@ -777,7 +1148,7 @@ export default function SocialReligiousPage({
   }, [sheetData, activeColumns]);
 
   const currentReligionConfig = RELIGION_OPTIONS.find(
-    (r) => r.key === sheetData?.religion
+    (r) => r.key === (sheetData?.religion || savedReligion)
   );
 
   const handleSharePdfReport = async () => {
@@ -933,31 +1304,11 @@ export default function SocialReligiousPage({
   if (!sheetData) {
     return (
       <SafeAreaView style={styles.centerContainer}>
-        <View style={styles.monthSwitcherRow}>
-          <TouchableOpacity
-            style={styles.monthArrowBtn}
-            onPress={() => setActiveMonthKey((prev) => shiftMonthKey(prev, -1))}
-            accessibilityLabel="আগের মাস"
-          >
-            <Ionicons name="chevron-back" size={18} color="#1E293B" />
-          </TouchableOpacity>
-          <Text style={styles.monthSwitcherLabel}>
-            {formattedBanglaMonthYear}
-          </Text>
-          <TouchableOpacity
-            style={styles.monthArrowBtn}
-            onPress={() => setActiveMonthKey((prev) => shiftMonthKey(prev, 1))}
-            accessibilityLabel="পরের মাস"
-          >
-            <Ionicons name="chevron-forward" size={18} color="#1E293B" />
-          </TouchableOpacity>
-        </View>
-
         <Ionicons name="book-outline" size={64} color="#2E7D32" />
         <Text style={styles.emptyTitle}>সামাজিক ও ধর্মীয় রিপোর্ট</Text>
         <Text style={styles.emptySubtitle}>
-          {formattedBanglaMonthYear} মাসের রিপোর্ট শুরু করতে নিচের বাটনে ক্লিক করে
-          আপনার ধর্ম নির্বাচন করুন।
+          রিপোর্ট শুরু করতে নিচের বাটনে ক্লিক করে আপনার ধর্ম নির্বাচন করুন। একবার
+          নির্বাচন করলে সকল মাসের জন্য শিট স্বয়ংক্রিয়ভাবে তৈরি হয়ে যাবে।
         </Text>
         <TouchableOpacity
           style={styles.primaryAddButton}
@@ -965,7 +1316,7 @@ export default function SocialReligiousPage({
         >
           <Ionicons name="add-circle-outline" size={22} color="#FFF" />
           <Text style={styles.primaryAddButtonText}>
-            নতুন শিট যুক্ত করুন (Add)
+            নতুন শিট তৈরি করুন (Add)
           </Text>
         </TouchableOpacity>
 
@@ -977,7 +1328,7 @@ export default function SocialReligiousPage({
                 <TouchableOpacity
                   key={item.key}
                   style={styles.religionOptionBtn}
-                  onPress={() => handleSelectReligion(item.key)}
+                  onPress={() => void handleSelectReligion(item.key)}
                 >
                   <Text style={styles.religionOptionText}>{item.label}</Text>
                   <Ionicons name="chevron-forward" size={20} color="#555" />
@@ -996,8 +1347,12 @@ export default function SocialReligiousPage({
     );
   }
 
-  const dawatiRows = (sheetData.dawatiTargets || []) as DawatiTargetItem[];
-  const kormiRows = (sheetData.kormiTargets || []) as KormiTargetItem[];
+  const dawatiRows = Array.isArray(sheetData.dawatiTargets)
+    ? (sheetData.dawatiTargets as DawatiTargetItem[])
+    : [];
+  const kormiRows = Array.isArray(sheetData.kormiTargets)
+    ? (sheetData.kormiTargets as KormiTargetItem[])
+    : [];
 
   return (
     <SafeAreaView style={styles.container}>
@@ -1057,12 +1412,14 @@ export default function SocialReligiousPage({
 
       <ScrollView
         style={styles.mainScroll}
-        contentContainerStyle={{ paddingBottom: 40 }}
+        contentContainerStyle={{ paddingBottom: 32 }}
+        keyboardShouldPersistTaps="handled"
       >
-        {/* Main Daily Sheet Table */}
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={true}
+          nestedScrollEnabled={true}
+          directionalLockEnabled={true}
           style={styles.tableWrapper}
         >
           <View>
@@ -1113,6 +1470,7 @@ export default function SocialReligiousPage({
                       <TouchableOpacity
                         key={col.id}
                         style={styles.cell}
+                        activeOpacity={0.7}
                         onPress={() =>
                           handleUpdateCell(entry.day, col.id, !isChecked)
                         }
@@ -1134,14 +1492,16 @@ export default function SocialReligiousPage({
                   }
 
                   if (col.type === 'social_dropdown') {
-                    const isDone = cellVal === true;
+                    const isDone =
+                      cellVal === true ||
+                      (typeof entry.socialWorkType === 'string' &&
+                        entry.socialWorkType.trim().length > 0);
                     return (
                       <TouchableOpacity
                         key={col.id}
                         style={[styles.cell, styles.socialColWidth]}
-                        onPress={() =>
-                          setSocialDropdownModal({ visible: true, day: entry.day })
-                        }
+                        activeOpacity={0.7}
+                        onPress={() => openSocialWorkModalForDay(entry.day)}
                       >
                         {isDone ? (
                           <View style={styles.socialSelectedBadge}>
@@ -1152,7 +1512,7 @@ export default function SocialReligiousPage({
                             />
                             <Text
                               style={styles.socialSelectedText}
-                              numberOfLines={1}
+                              numberOfLines={2}
                             >
                               {entry.socialWorkType}
                             </Text>
@@ -1165,49 +1525,54 @@ export default function SocialReligiousPage({
                   }
 
                   if (col.type === 'number') {
-                    const isJamat = isJamatCol(col.id, col.label);
+                    const hasVal =
+                      cellVal !== null &&
+                      cellVal !== undefined &&
+                      String(cellVal) !== '';
                     return (
-                      <View key={col.id} style={styles.cell}>
-                        <TextInput
-                          style={styles.numberInput}
-                          keyboardType="numeric"
-                          placeholder={isJamat ? '1-5' : '-'}
-                          value={
-                            cellVal !== null && cellVal !== undefined
-                              ? String(cellVal)
-                              : ''
-                          }
-                          onChangeText={(txt) => {
-                            const cleaned = txt.replace(/[^0-9]/g, '');
-                            if (cleaned === '') {
-                              handleUpdateCell(entry.day, col.id, null);
-                              return;
+                      <TouchableOpacity
+                        key={col.id}
+                        style={styles.cell}
+                        activeOpacity={0.7}
+                        onPress={() => openQuickCellEditor(entry.day, col)}
+                      >
+                        <View style={styles.tapInputBox}>
+                          <Text
+                            style={
+                              hasVal
+                                ? styles.tapInputText
+                                : styles.tapInputPlaceholder
                             }
-                            let num = Number(cleaned);
-                            if (isJamat) {
-                              num = Math.min(5, num);
-                            }
-                            handleUpdateCell(entry.day, col.id, num);
-                          }}
-                        />
-                      </View>
+                          >
+                            {hasVal ? String(cellVal) : '-'}
+                          </Text>
+                        </View>
+                      </TouchableOpacity>
                     );
                   }
 
+                  const hasComment =
+                    typeof cellVal === 'string' && cellVal.trim().length > 0;
                   return (
-                    <View
+                    <TouchableOpacity
                       key={col.id}
                       style={[styles.cell, styles.commentColWidth]}
+                      activeOpacity={0.7}
+                      onPress={() => openQuickCellEditor(entry.day, col)}
                     >
-                      <TextInput
-                        style={styles.textInput}
-                        placeholder="মন্তব্য..."
-                        value={typeof cellVal === 'string' ? cellVal : ''}
-                        onChangeText={(txt) =>
-                          handleUpdateCell(entry.day, col.id, txt)
-                        }
-                      />
-                    </View>
+                      <View style={styles.tapCommentBox}>
+                        <Text
+                          style={
+                            hasComment
+                              ? styles.tapCommentText
+                              : styles.tapInputPlaceholder
+                          }
+                          numberOfLines={2}
+                        >
+                          {hasComment ? cellVal : 'মন্তব্য...'}
+                        </Text>
+                      </View>
+                    </TouchableOpacity>
                   );
                 })}
 
@@ -1246,186 +1611,280 @@ export default function SocialReligiousPage({
           </View>
         </ScrollView>
 
-        {/* Bottom Dawati Target Table */}
+        {/* Dawati Target Table */}
         {sheetData.isDawatiListVisible && (
-          <View style={styles.listSection}>
-            <View style={styles.targetCard}>
-              <Text style={styles.targetCardTitle}>দাওয়াতি টার্গেট তালিকা</Text>
+          <View style={styles.fitTableSection}>
+            <View style={styles.fitTableTopBar}>
+              <Text style={styles.fitTableHeading}>দাওয়াতি টার্গেট তালিকা</Text>
+              <TouchableOpacity
+                style={styles.inlinePlusBtn}
+                onPress={() => openAddTargetModal('dawati')}
+                accessibilityLabel="দাওয়াতি টার্গেট যুক্ত করুন"
+              >
+                <Ionicons name="add" size={18} color="#FFF" />
+                <Text style={styles.inlinePlusBtnText}>যুক্ত করুন</Text>
+              </TouchableOpacity>
+            </View>
 
-              <ScrollView horizontal showsHorizontalScrollIndicator={true}>
-                <View style={styles.borderedTable}>
-                  <View style={styles.subTableHeader}>
-                    <Text style={[styles.subTh, styles.serialCell]}>ক্রমিক</Text>
-                    <Text style={[styles.subTh, styles.nameCell]}>নাম</Text>
-                    <Text style={[styles.subTh, styles.dateCell]}>
-                      টার্গেট তারিখ
-                    </Text>
-                    <Text style={[styles.subTh, styles.dateCell]}>
-                      যোগাযোগ তারিখ
-                    </Text>
-                    {dawatiRows.length > 0 && (
-                      <Text style={[styles.subTh, styles.deleteColCell]}>
-                        ডিলিট
-                      </Text>
-                    )}
-                  </View>
-
-                  {dawatiRows.length === 0 ? (
-                    <Text style={styles.emptyListHint}>
-                      এখনো কোনো নাম যুক্ত করা হয়নি।
-                    </Text>
-                  ) : (
-                    dawatiRows.map((item, idx) => (
-                      <View
-                        key={item.id}
-                        style={[
-                          styles.subTableRow,
-                          idx % 2 === 1 && styles.tableRowAlt,
-                        ]}
-                      >
-                        <Text style={[styles.subTd, styles.serialCell]}>
-                          {item.serial}
-                        </Text>
-                        <Text
-                          style={[
-                            styles.subTd,
-                            styles.nameCell,
-                            { fontWeight: '600' },
-                          ]}
-                        >
-                          {item.name}
-                        </Text>
-                        <Text style={[styles.subTd, styles.dateCell]}>
-                          {item.targetAddedDate}
-                        </Text>
-                        <Text style={[styles.subTd, styles.dateCell]}>
-                          {item.lastContactDate}
-                        </Text>
-                        <View style={[styles.subTdCenter, styles.deleteColCell]}>
-                          <TouchableOpacity
-                            style={styles.rowDeleteBtn}
-                            onPress={() => confirmAndRemoveDawatiTarget(item)}
-                          >
-                            <Ionicons
-                              name="trash-outline"
-                              size={14}
-                              color="#DC2626"
-                            />
-                            <Text style={styles.rowDeleteBtnText}>ডিলিট</Text>
-                          </TouchableOpacity>
-                        </View>
-                      </View>
-                    ))
-                  )}
-                </View>
-              </ScrollView>
-
-              <View style={styles.tablePlusActionRow}>
-                <TouchableOpacity
-                  style={styles.tablePlusBtn}
-                  onPress={() => openAddTargetModal('dawati')}
-                  accessibilityLabel="দাওয়াতি টার্গেট যুক্ত করুন"
-                >
-                  <Ionicons name="add" size={20} color="#FFF" />
-                </TouchableOpacity>
+            <View style={styles.fitBorderedTable}>
+              <View style={styles.subTableHeader}>
+                <Text style={[styles.subTh, styles.dawatiSerialW]}>ক্রমিক</Text>
+                <Text style={[styles.subTh, styles.dawatiNameW]}>নাম</Text>
+                <Text style={[styles.subTh, styles.dawatiDateW]}>টার্গেট</Text>
+                <Text style={[styles.subTh, styles.dawatiDateW]}>যোগাযোগ</Text>
+                {dawatiRows.length > 0 && (
+                  <Text
+                    style={[
+                      styles.subTh,
+                      styles.targetDeleteW,
+                      { borderRightWidth: 0 },
+                    ]}
+                  >
+                    ডিলিট
+                  </Text>
+                )}
               </View>
+
+              {dawatiRows.length === 0 ? (
+                <Text style={styles.fitEmptyHint}>
+                  এখনো কোনো নাম যুক্ত করা হয়নি।
+                </Text>
+              ) : (
+                dawatiRows.map((item, idx) => (
+                  <View
+                    key={item.id || `dawati_row_${idx}`}
+                    style={[
+                      styles.subTableRow,
+                      idx % 2 === 1 && styles.tableRowAlt,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.subTd,
+                        styles.dawatiSerialW,
+                        { textAlign: 'center' },
+                      ]}
+                    >
+                      {idx + 1}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.subTd,
+                        styles.dawatiNameW,
+                        { fontWeight: '600' },
+                      ]}
+                      numberOfLines={2}
+                    >
+                      {item.name}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.subTd,
+                        styles.dawatiDateW,
+                        { textAlign: 'center', fontSize: 10.5 },
+                      ]}
+                    >
+                      {item.targetAddedDate}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.subTd,
+                        styles.dawatiDateW,
+                        { textAlign: 'center', fontSize: 10.5 },
+                      ]}
+                    >
+                      {item.lastContactDate}
+                    </Text>
+                    <View style={[styles.subTdCenter, styles.targetDeleteW]}>
+                      <TouchableOpacity
+                        style={styles.targetDeleteActionBtn}
+                        activeOpacity={0.6}
+                        hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                        onPress={() => confirmAndRemoveDawatiTarget(item, idx)}
+                      >
+                        <Ionicons
+                          name="trash-outline"
+                          size={14}
+                          color="#DC2626"
+                        />
+                        <Text style={styles.targetDeleteActionText}>ডিলিট</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ))
+              )}
             </View>
           </View>
         )}
 
-        {/* Bottom Kormi Target Table */}
+        {/* Kormi Target Table */}
         {sheetData.isKormiListVisible && (
-          <View style={styles.listSection}>
-            <View style={styles.targetCard}>
-              <Text style={styles.targetCardTitle}>কর্মী টার্গেট তালিকা</Text>
+          <View style={styles.fitTableSection}>
+            <View style={styles.fitTableTopBar}>
+              <Text style={styles.fitTableHeading}>কর্মী টার্গেট তালিকা</Text>
+              <TouchableOpacity
+                style={[styles.inlinePlusBtn, { backgroundColor: '#2E7D32' }]}
+                onPress={() => openAddTargetModal('kormi')}
+                accessibilityLabel="কর্মী টার্গেট যুক্ত করুন"
+              >
+                <Ionicons name="add" size={18} color="#FFF" />
+                <Text style={styles.inlinePlusBtnText}>যুক্ত করুন</Text>
+              </TouchableOpacity>
+            </View>
 
-              <ScrollView horizontal showsHorizontalScrollIndicator={true}>
-                <View style={styles.borderedTable}>
-                  <View style={styles.subTableHeader}>
-                    <Text style={[styles.subTh, styles.serialCell]}>
-                      সিরিয়াল
-                    </Text>
-                    <Text style={[styles.subTh, styles.kormiNameCell]}>
-                      নাম
-                    </Text>
-                    {kormiRows.length > 0 && (
-                      <Text style={[styles.subTh, styles.deleteColCell]}>
-                        ডিলিট
-                      </Text>
-                    )}
-                  </View>
-
-                  {kormiRows.length === 0 ? (
-                    <Text style={styles.emptyListHint}>
-                      এখনো কোনো নাম যুক্ত করা হয়নি।
-                    </Text>
-                  ) : (
-                    kormiRows.map((item, idx) => (
-                      <View
-                        key={item.id}
-                        style={[
-                          styles.subTableRow,
-                          idx % 2 === 1 && styles.tableRowAlt,
-                        ]}
-                      >
-                        <Text style={[styles.subTd, styles.serialCell]}>
-                          {item.serial}
-                        </Text>
-                        <Text
-                          style={[
-                            styles.subTd,
-                            styles.kormiNameCell,
-                            { fontWeight: '600' },
-                          ]}
-                        >
-                          {item.name}
-                        </Text>
-                        <View style={[styles.subTdCenter, styles.deleteColCell]}>
-                          <TouchableOpacity
-                            style={styles.rowDeleteBtn}
-                            onPress={() => confirmAndRemoveKormiTarget(item)}
-                          >
-                            <Ionicons
-                              name="trash-outline"
-                              size={14}
-                              color="#DC2626"
-                            />
-                            <Text style={styles.rowDeleteBtnText}>ডিলিট</Text>
-                          </TouchableOpacity>
-                        </View>
-                      </View>
-                    ))
-                  )}
-                </View>
-              </ScrollView>
-
-              <View style={styles.tablePlusActionRow}>
-                <TouchableOpacity
-                  style={[styles.tablePlusBtn, { backgroundColor: '#2E7D32' }]}
-                  onPress={() => openAddTargetModal('kormi')}
-                  accessibilityLabel="কর্মী টার্গেট যুক্ত করুন"
-                >
-                  <Ionicons name="add" size={20} color="#FFF" />
-                </TouchableOpacity>
+            <View style={styles.fitBorderedTable}>
+              <View style={styles.subTableHeader}>
+                <Text style={[styles.subTh, styles.kormiSerialW]}>সিরিয়াল</Text>
+                <Text style={[styles.subTh, styles.kormiNameW]}>নাম</Text>
+                {kormiRows.length > 0 && (
+                  <Text
+                    style={[
+                      styles.subTh,
+                      styles.targetDeleteW,
+                      { borderRightWidth: 0 },
+                    ]}
+                  >
+                    ডিলিট
+                  </Text>
+                )}
               </View>
+
+              {kormiRows.length === 0 ? (
+                <Text style={styles.fitEmptyHint}>
+                  এখনো কোনো নাম যুক্ত করা হয়নি।
+                </Text>
+              ) : (
+                kormiRows.map((item, idx) => (
+                  <View
+                    key={item.id || `kormi_row_${idx}`}
+                    style={[
+                      styles.subTableRow,
+                      idx % 2 === 1 && styles.tableRowAlt,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.subTd,
+                        styles.kormiSerialW,
+                        { textAlign: 'center' },
+                      ]}
+                    >
+                      {idx + 1}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.subTd,
+                        styles.kormiNameW,
+                        { fontWeight: '600' },
+                      ]}
+                      numberOfLines={2}
+                    >
+                      {item.name}
+                    </Text>
+                    <View style={[styles.subTdCenter, styles.targetDeleteW]}>
+                      <TouchableOpacity
+                        style={styles.targetDeleteActionBtn}
+                        activeOpacity={0.6}
+                        hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                        onPress={() => confirmAndRemoveKormiTarget(item, idx)}
+                      >
+                        <Ionicons
+                          name="trash-outline"
+                          size={14}
+                          color="#DC2626"
+                        />
+                        <Text style={styles.targetDeleteActionText}>ডিলিট</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ))
+              )}
             </View>
           </View>
         )}
-
-        <View style={styles.bottomOptionsBar}>
-          <TouchableOpacity
-            style={styles.bottomDotTriggerBtn}
-            onPress={() => setSettingsMenuVisible(true)}
-          >
-            <Ionicons name="ellipsis-horizontal" size={20} color="#1E293B" />
-            <Text style={styles.bottomDotTriggerText}>
-              সেটিংস ও অপশন (⋮)
-            </Text>
-          </TouchableOpacity>
-        </View>
       </ScrollView>
 
-      {/* Add Dawati / Kormi Target Modal (Triggered from Table + Button) */}
+      {/* Single Cell Quick Edit Modal */}
+      <Modal
+        visible={quickCellModal.visible}
+        transparent
+        animationType="fade"
+        onRequestClose={() =>
+          setQuickCellModal({ visible: false, day: null, col: null, value: '' })
+        }
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>
+              তারিখ {quickCellModal.day} — {quickCellModal.col?.label}
+            </Text>
+            <TextInput
+              style={styles.formInput}
+              autoFocus
+              keyboardType={
+                quickCellModal.col?.type === 'number' ? 'numeric' : 'default'
+              }
+              placeholder={
+                quickCellModal.col?.type === 'number'
+                  ? 'সংখ্যা লিখুন'
+                  : 'মন্তব্য লিখুন...'
+              }
+              value={quickCellModal.value}
+              onChangeText={(txt) => {
+                if (quickCellModal.col?.type === 'number') {
+                  const cleaned = txt.replace(/[^0-9]/g, '');
+                  if (cleaned === '') {
+                    setQuickCellModal((prev) => ({ ...prev, value: '' }));
+                    return;
+                  }
+                  let num = Number(cleaned);
+                  if (
+                    isJamatCol(quickCellModal.col.id) &&
+                    sheetData.religion === 'islam'
+                  ) {
+                    if (num > 5) return;
+                  }
+                  setQuickCellModal((prev) => ({
+                    ...prev,
+                    value: String(num),
+                  }));
+                } else {
+                  setQuickCellModal((prev) => ({ ...prev, value: txt }));
+                }
+              }}
+            />
+
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
+              <TouchableOpacity
+                style={[styles.modalCloseBtn, { flex: 1, marginTop: 0 }]}
+                onPress={() =>
+                  setQuickCellModal({
+                    visible: false,
+                    day: null,
+                    col: null,
+                    value: '',
+                  })
+                }
+              >
+                <Text style={styles.modalCloseBtnText}>বাতিল</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.modalCloseBtn,
+                  { flex: 1, marginTop: 0, backgroundColor: '#2E7D32' },
+                ]}
+                onPress={handleSaveQuickCell}
+              >
+                <Text style={[styles.modalCloseBtnText, { color: '#FFF' }]}>
+                  সেভ করুন
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Add Dawati / Kormi Target Modal */}
       <Modal
         visible={addTargetModalType !== null}
         transparent
@@ -1561,7 +2020,7 @@ export default function SocialReligiousPage({
             >
               <Ionicons name="options-outline" size={20} color="#1565C0" />
               <Text style={styles.menuRowText}>
-                কলাম সেটিংস (দাওয়াতি, কর্মী, যোগাযোগ, বই বিতরণ)
+                কলাম সেটিংস (দাওয়াতি, কর্মী, যোগাযোগ, বই বিলি)
               </Text>
             </TouchableOpacity>
 
@@ -1579,6 +2038,19 @@ export default function SocialReligiousPage({
             </TouchableOpacity>
 
             <TouchableOpacity
+              style={styles.menuRowBtn}
+              onPress={() => {
+                setSettingsMenuVisible(false);
+                setReligionModalVisible(true);
+              }}
+            >
+              <Ionicons name="sync-outline" size={20} color="#B45309" />
+              <Text style={styles.menuRowText}>
+               আপনার নির্বাচিত ধর্ম
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
               style={styles.modalCloseBtn}
               onPress={() => setSettingsMenuVisible(false)}
             >
@@ -1588,7 +2060,55 @@ export default function SocialReligiousPage({
         </TouchableOpacity>
       </Modal>
 
-      {/* Extra Columns Settings Modal (Add / Remove from Settings) */}
+      {/* Religion Correction Modal */}
+      <Modal
+        visible={religionModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setReligionModalVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>নির্বাচন করুন</Text>
+            <Text style={styles.modalSub}>
+              নির্বাচিত ধর্মটি {formattedBanglaMonthYear} এবং পরবর্তী সকল মাসের
+              শিটের জন্য প্রযোজ্য হবে।
+            </Text>
+            {RELIGION_OPTIONS.map((item) => {
+              const isCurrent = sheetData.religion === item.key;
+              return (
+                <TouchableOpacity
+                  key={item.key}
+                  style={styles.religionOptionBtn}
+                  onPress={() => void handleSelectReligion(item.key)}
+                >
+                  <Text
+                    style={[
+                      styles.religionOptionText,
+                      isCurrent && { color: '#1B5E20', fontWeight: '700' },
+                    ]}
+                  >
+                    {item.label}
+                  </Text>
+                  <Ionicons
+                    name={isCurrent ? 'checkmark-circle' : 'chevron-forward'}
+                    size={20}
+                    color={isCurrent ? '#2E7D32' : '#555'}
+                  />
+                </TouchableOpacity>
+              );
+            })}
+            <TouchableOpacity
+              style={styles.modalCloseBtn}
+              onPress={() => setReligionModalVisible(false)}
+            >
+              <Text style={styles.modalCloseBtnText}>বাতিল</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Extra Columns Settings Modal */}
       <Modal
         visible={columnSettingsModalVisible}
         transparent
@@ -1648,7 +2168,7 @@ export default function SocialReligiousPage({
         </View>
       </Modal>
 
-      {/* Bottom Target Tables Settings Modal (Add / Remove from Settings) */}
+      {/* Bottom Target Tables Settings Modal */}
       <Modal
         visible={targetTableSettingsVisible}
         transparent
@@ -1847,55 +2367,105 @@ export default function SocialReligiousPage({
         </View>
       </Modal>
 
-      <Modal visible={socialDropdownModal.visible} transparent animationType="slide">
+      {/* Multiple Social Work Selection Modal */}
+      <Modal
+        visible={socialDropdownModal.visible}
+        transparent
+        animationType="slide"
+        onRequestClose={() =>
+          setSocialDropdownModal({ visible: false, day: null })
+        }
+      >
         <View style={styles.modalOverlay}>
-          <View style={styles.modalCard}>
+          <View style={[styles.modalCard, { maxHeight: '85%' }]}>
             <Text style={styles.modalTitle}>
               সামাজিক কাজ নির্বাচন করুন (তারিখ: {socialDropdownModal.day})
             </Text>
-            <ScrollView style={{ maxHeight: 340 }}>
-              {SOCIAL_WORK_OPTIONS.map((work, index) => (
-                <TouchableOpacity
-                  key={work}
-                  style={styles.religionOptionBtn}
-                  onPress={() => handleSelectSocialWork(work)}
-                >
-                  <Text style={styles.religionOptionText}>
-                    {index + 1}. {work}
-                  </Text>
-                  <Ionicons
-                    name="checkmark-circle-outline"
-                    size={20}
-                    color="#2E7D32"
-                  />
-                </TouchableOpacity>
-              ))}
+            <Text style={styles.modalSub}>
+              একাধিক কাজ সিলেক্ট করতে পারবেন:
+            </Text>
+
+            <ScrollView style={{ maxHeight: 360 }}>
+              {UPDATED_SOCIAL_WORK_OPTIONS.map((work) => {
+                const selectedItem = selectedSocialMap[work];
+                const isSelected = Boolean(selectedItem);
+                const needsCount = hasCountPrompt(work);
+                const needsCustom = isOtherOption(work);
+
+                return (
+                  <View key={work} style={styles.socialOptionBlock}>
+                    <TouchableOpacity
+                      style={styles.socialOptionRow}
+                      onPress={() => toggleSocialWorkOption(work)}
+                    >
+                      <Ionicons
+                        name={isSelected ? 'checkbox' : 'square-outline'}
+                        size={21}
+                        color={isSelected ? '#2E7D32' : '#64748B'}
+                      />
+                      <Text style={styles.socialOptionText}>{work}</Text>
+                    </TouchableOpacity>
+
+                    {isSelected && needsCount && (
+                      <View style={styles.socialSubInputRow}>
+                        <Text style={styles.socialSubInputLabel}>
+                          সংখ্যা লিখুন:
+                        </Text>
+                        <TextInput
+                          style={styles.socialSubInput}
+                          keyboardType="numeric"
+                          placeholder="যেমন: ২"
+                          value={selectedItem.count || ''}
+                          onChangeText={(txt) =>
+                            updateSocialWorkExtraField(work, 'count', txt)
+                          }
+                        />
+                      </View>
+                    )}
+
+                    {isSelected && needsCustom && (
+                      <View style={styles.socialSubInputRow}>
+                        <TextInput
+                          style={[styles.socialSubInput, { flex: 1 }]}
+                          placeholder="অন্যান্য কাজের বিবরণ লিখুন..."
+                          value={selectedItem.customText || ''}
+                          onChangeText={(txt) =>
+                            updateSocialWorkExtraField(work, 'customText', txt)
+                          }
+                        />
+                      </View>
+                    )}
+                  </View>
+                );
+              })}
             </ScrollView>
+
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
               <TouchableOpacity
-                style={[
-                  styles.modalCloseBtn,
-                  { flex: 1, backgroundColor: '#FFEBEE' },
-                ]}
-                onPress={() => handleSelectSocialWork(null)}
-              >
-                <Text style={[styles.modalCloseBtnText, { color: '#C62828' }]}>
-                  মুছে ফেলুন (FALSE)
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.modalCloseBtn, { flex: 1 }]}
+                style={[styles.modalCloseBtn, { flex: 1, marginTop: 0 }]}
                 onPress={() =>
                   setSocialDropdownModal({ visible: false, day: null })
                 }
               >
-                <Text style={styles.modalCloseBtnText}>বন্ধ করুন</Text>
+                <Text style={styles.modalCloseBtnText}>বাতিল</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.modalCloseBtn,
+                  { flex: 1.3, backgroundColor: '#2E7D32', marginTop: 0 },
+                ]}
+                onPress={handleSaveMultipleSocialWorks}
+              >
+                <Text style={[styles.modalCloseBtnText, { color: '#FFF' }]}>
+                  সেভ করুন
+                </Text>
               </TouchableOpacity>
             </View>
           </View>
         </View>
       </Modal>
 
+      {/* Full Row Edit Modal */}
       <Modal
         visible={editingDay !== null}
         transparent
@@ -1909,7 +2479,7 @@ export default function SocialReligiousPage({
             </Text>
             <ScrollView style={{ marginVertical: 8 }}>
               {activeColumns.map((col) => {
-                if (col.type === 'date' || isReportCol(col.id, col.label)) {
+                if (col.type === 'date' || isReportCol(col.id)) {
                   return null;
                 }
                 const val = editDraftValues[col.id];
@@ -1938,45 +2508,63 @@ export default function SocialReligiousPage({
                 }
 
                 if (col.type === 'social_dropdown') {
-                  const checked = val === true;
+                  const hasSocial =
+                    val === true ||
+                    (typeof editDraftSocialType === 'string' &&
+                      editDraftSocialType.trim().length > 0);
                   return (
                     <View key={col.id} style={styles.editModalField}>
                       <TouchableOpacity
                         style={styles.editModalRow}
-                        onPress={() =>
-                          setEditDraftValues((prev) => ({
-                            ...prev,
-                            [col.id]: !checked,
-                          }))
-                        }
+                        onPress={() => {
+                          if (hasSocial) {
+                            setEditDraftValues((prev) => ({
+                              ...prev,
+                              [col.id]: false,
+                            }));
+                            setEditDraftSocialType(undefined);
+                          } else {
+                            setEditDraftValues((prev) => ({
+                              ...prev,
+                              [col.id]: true,
+                            }));
+                            setEditDraftSocialType(
+                              editDraftSocialType ||
+                                UPDATED_SOCIAL_WORK_OPTIONS[0]
+                            );
+                          }
+                        }}
                       >
                         <Text style={styles.editModalLabel}>{col.label}</Text>
                         <Ionicons
-                          name={checked ? 'checkbox' : 'square-outline'}
+                          name={hasSocial ? 'checkbox' : 'square-outline'}
                           size={22}
                           color="#2E7D32"
                         />
                       </TouchableOpacity>
-                      {checked && (
+                      {hasSocial && (
                         <TextInput
                           style={styles.formInput}
-                          placeholder="সামাজিক কাজের ধরন"
-                          value={
-                            editDraftSocialType || SOCIAL_WORK_OPTIONS[0] || ''
-                          }
-                          onChangeText={setEditDraftSocialType}
+                          placeholder="সামাজিক কাজের বিবরণ"
+                          value={editDraftSocialType || ''}
+                          onChangeText={(txt) => {
+                            setEditDraftSocialType(txt);
+                            setEditDraftValues((prev) => ({
+                              ...prev,
+                              [col.id]: txt.trim().length > 0,
+                            }));
+                          }}
                         />
                       )}
                     </View>
                   );
                 }
 
-                const isJamat = isJamatCol(col.id, col.label);
+                const isJamat =
+                  isJamatCol(col.id) && sheetData.religion === 'islam';
                 return (
                   <View key={col.id} style={styles.editModalField}>
-                    <Text style={styles.editModalLabel}>
-                      {col.label} {isJamat ? '(১-৫)' : ''}
-                    </Text>
+                    <Text style={styles.editModalLabel}>{col.label}</Text>
                     <TextInput
                       style={styles.formInput}
                       keyboardType={col.type === 'number' ? 'numeric' : 'default'}
@@ -1994,7 +2582,7 @@ export default function SocialReligiousPage({
                             return;
                           }
                           let num = Number(cleaned);
-                          if (isJamat) num = Math.min(5, num);
+                          if (isJamat && num > 5) return;
                           setEditDraftValues((prev) => ({
                             ...prev,
                             [col.id]: num,
@@ -2074,31 +2662,6 @@ const styles = StyleSheet.create({
   },
   primaryAddButtonText: { color: '#FFF', fontSize: 16, fontWeight: '600' },
 
-  monthSwitcherRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    backgroundColor: '#FFFFFF',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: '#CBD5E1',
-    marginBottom: 14,
-  },
-  monthArrowBtn: {
-    padding: 4,
-    borderRadius: 6,
-    backgroundColor: '#F1F5F9',
-  },
-  monthSwitcherLabel: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: '#0F172A',
-    minWidth: 120,
-    textAlign: 'center',
-  },
-
   headerBar: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -2160,7 +2723,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#263238',
   },
   cellHeader: {
-    width: 115,
+    width: 112,
     paddingVertical: 10,
     paddingHorizontal: 6,
     borderRightWidth: 1,
@@ -2184,18 +2747,19 @@ const styles = StyleSheet.create({
     backgroundColor: '#FAFAFA',
   },
   cell: {
-    width: 115,
+    width: 112,
     minHeight: 42,
     paddingHorizontal: 6,
+    paddingVertical: 4,
     borderRightWidth: 1,
     borderRightColor: '#ECEFF1',
     justifyContent: 'center',
     alignItems: 'center',
   },
-  dateColWidth: { width: 55 },
-  socialColWidth: { width: 135 },
-  commentColWidth: { width: 160 },
-  actionColWidth: { width: 76 },
+  dateColWidth: { width: 52 },
+  socialColWidth: { width: 155 },
+  commentColWidth: { width: 155 },
+  actionColWidth: { width: 74 },
 
   dateText: { fontSize: 13, fontWeight: '700', color: '#37474F' },
   checkboxBox: {
@@ -2219,21 +2783,49 @@ const styles = StyleSheet.create({
     gap: 4,
     maxWidth: '100%',
   },
-  socialSelectedText: { fontSize: 12, color: '#1B5E20', fontWeight: '600' },
+  socialSelectedText: {
+    fontSize: 11.5,
+    color: '#1B5E20',
+    fontWeight: '600',
+    flexShrink: 1,
+  },
 
-  numberInput: {
+  tapInputBox: {
     width: '100%',
-    textAlign: 'center',
+    minHeight: 28,
+    justifyContent: 'center',
+    alignItems: 'center',
+    backgroundColor: '#F8FAFC',
+    borderRadius: 4,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    paddingHorizontal: 4,
+  },
+  tapInputText: {
     fontSize: 13,
-    color: '#1A1A1A',
-    paddingVertical: 4,
+    fontWeight: '600',
+    color: '#0F172A',
   },
-  textInput: {
+  tapInputPlaceholder: {
+    fontSize: 11.5,
+    color: '#94A3B8',
+  },
+  tapCommentBox: {
     width: '100%',
-    fontSize: 12,
-    color: '#1A1A1A',
-    paddingVertical: 4,
+    minHeight: 28,
+    justifyContent: 'center',
+    backgroundColor: '#F8FAFC',
+    borderRadius: 4,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    paddingHorizontal: 6,
+    paddingVertical: 3,
   },
+  tapCommentText: {
+    fontSize: 12,
+    color: '#1E293B',
+  },
+
   rowEditBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2256,7 +2848,7 @@ const styles = StyleSheet.create({
     borderTopColor: '#2E7D32',
   },
   cellFooter: {
-    width: 115,
+    width: 112,
     paddingVertical: 10,
     paddingHorizontal: 6,
     borderRightWidth: 1,
@@ -2270,23 +2862,112 @@ const styles = StyleSheet.create({
     color: '#1B5E20',
   },
 
-  listSection: {
+  fitTableSection: {
     marginHorizontal: 12,
-    marginTop: 12,
+    marginTop: 14,
   },
-  targetCard: {
-    backgroundColor: '#FFF',
-    borderRadius: 8,
-    padding: 12,
-    borderWidth: 1,
-    borderColor: '#CFD8DC',
+  fitTableTopBar: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 6,
   },
-  targetCardTitle: {
-    fontSize: 15,
+  fitTableHeading: {
+    fontSize: 14.5,
     fontWeight: '700',
-    color: '#263238',
-    marginBottom: 10,
+    color: '#1E293B',
   },
+  inlinePlusBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#1565C0',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+    gap: 4,
+  },
+  inlinePlusBtnText: {
+    color: '#FFF',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  fitBorderedTable: {
+    width: '100%',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 6,
+    overflow: 'hidden',
+    backgroundColor: '#FFFFFF',
+  },
+  subTableHeader: {
+    flexDirection: 'row',
+    backgroundColor: '#334155',
+    alignItems: 'center',
+  },
+  subTh: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+    borderRightWidth: 1,
+    borderRightColor: '#475569',
+    textAlign: 'center',
+  },
+  subTableRow: {
+    flexDirection: 'row',
+    borderBottomWidth: 1,
+    borderBottomColor: '#CBD5E1',
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+  },
+  subTd: {
+    fontSize: 12,
+    color: '#1E293B',
+    paddingVertical: 8,
+    paddingHorizontal: 5,
+    borderRightWidth: 1,
+    borderRightColor: '#CBD5E1',
+  },
+  subTdCenter: {
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingVertical: 6,
+    paddingHorizontal: 4,
+  },
+
+  // নির্দিষ্ট প্রস্থের কলাম যেন Touch/Delete বাটন কোনোভাবেই চাপা না পড়ে
+  dawatiSerialW: { width: 48 },
+  dawatiNameW: { flex: 1, minWidth: 85 },
+  dawatiDateW: { width: 78 },
+  kormiSerialW: { width: 58 },
+  kormiNameW: { flex: 1, minWidth: 120 },
+  targetDeleteW: { width: 64 },
+
+  targetDeleteActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+    backgroundColor: '#FEF2F2',
+    paddingHorizontal: 6,
+    paddingVertical: 5,
+    borderRadius: 5,
+    borderWidth: 1,
+    borderColor: '#FCA5A5',
+  },
+  targetDeleteActionText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#DC2626',
+  },
+  fitEmptyHint: {
+    fontSize: 12,
+    color: '#64748B',
+    textAlign: 'center',
+    paddingVertical: 12,
+  },
+
   formInput: {
     borderWidth: 1,
     borderColor: '#CFD8DC',
@@ -2313,113 +2994,46 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 9,
   },
-  tablePlusActionRow: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    marginTop: 10,
-  },
-  tablePlusBtn: {
-    backgroundColor: '#1565C0',
-    justifyContent: 'center',
-    alignItems: 'center',
-    width: 38,
-    height: 38,
-    borderRadius: 8,
-  },
 
-  borderedTable: {
-    borderWidth: 1,
-    borderColor: '#CBD5E1',
-    borderRadius: 6,
-    overflow: 'hidden',
-    backgroundColor: '#FFFFFF',
-  },
-  subTableHeader: {
-    flexDirection: 'row',
-    backgroundColor: '#334155',
-  },
-  subTh: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#FFFFFF',
-    paddingVertical: 9,
-    paddingHorizontal: 8,
-    borderRightWidth: 1,
-    borderRightColor: '#475569',
-    textAlign: 'center',
-  },
-  subTableRow: {
-    flexDirection: 'row',
+  socialOptionBlock: {
     borderBottomWidth: 1,
-    borderBottomColor: '#CBD5E1',
-    backgroundColor: '#FFFFFF',
-    alignItems: 'center',
-  },
-  subTd: {
-    fontSize: 12,
-    color: '#1E293B',
+    borderBottomColor: '#F1F5F9',
     paddingVertical: 8,
-    paddingHorizontal: 8,
-    borderRightWidth: 1,
-    borderRightColor: '#CBD5E1',
-  },
-  subTdCenter: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingVertical: 6,
     paddingHorizontal: 6,
   },
-  serialCell: { width: 64, textAlign: 'center' },
-  nameCell: { width: 170 },
-  kormiNameCell: { width: 230 },
-  dateCell: { width: 118, textAlign: 'center' },
-  deleteColCell: { width: 84 },
-
-  rowDeleteBtn: {
+  socialOptionRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
-    backgroundColor: '#FEF2F2',
-    paddingHorizontal: 7,
-    paddingVertical: 4,
-    borderRadius: 5,
-    borderWidth: 1,
-    borderColor: '#FECACA',
+    gap: 10,
   },
-  rowDeleteBtnText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#DC2626',
+  socialOptionText: {
+    fontSize: 14,
+    color: '#1E293B',
+    fontWeight: '500',
+    flex: 1,
   },
-
-  emptyListHint: {
-    fontSize: 12,
-    color: '#888',
-    textAlign: 'center',
-    paddingVertical: 12,
-    width: 360,
-  },
-
-  bottomOptionsBar: {
-    marginHorizontal: 12,
-    marginTop: 14,
-    alignItems: 'center',
-  },
-  bottomDotTriggerBtn: {
+  socialSubInputRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    backgroundColor: '#FFFFFF',
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: '#CFD8DC',
+    marginTop: 6,
+    marginLeft: 31,
   },
-  bottomDotTriggerText: {
+  socialSubInputLabel: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: '#475569',
+  },
+  socialSubInput: {
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
     fontSize: 13,
-    fontWeight: '700',
-    color: '#263238',
+    minWidth: 90,
+    backgroundColor: '#F8FAFC',
+    color: '#0F172A',
   },
 
   menuRowBtn: {
@@ -2435,6 +3049,7 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '600',
     color: '#1E293B',
+    flex: 1,
   },
 
   toggleSettingRow: {

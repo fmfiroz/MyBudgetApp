@@ -1,6 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Print from 'expo-print';
+import { useRouter } from 'expo-router';
 import * as Sharing from 'expo-sharing';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
@@ -14,6 +15,7 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import {
@@ -57,6 +59,11 @@ interface SelectedSocialWorkItem {
   name: string;
   count?: string;
   customText?: string;
+}
+
+interface ReporterProfile {
+  name: string;
+  designation: string;
 }
 
 const BANGLA_MONTHS = [
@@ -431,6 +438,39 @@ export default function SocialReligiousPage({
   selectedMonthKey,
   userId = null,
 }: Props) {
+  const router = useRouter();
+  const { width: screenWidth } = useWindowDimensions();
+
+  // Responsive column sizing
+  const isCompactScreen = screenWidth < 600;
+  const responsiveWidths = useMemo(() => {
+    if (screenWidth >= 900) {
+      return {
+        date: 58,
+        standard: 124,
+        social: 175,
+        comment: 175,
+        action: 82,
+      };
+    }
+    if (screenWidth >= 600) {
+      return {
+        date: 54,
+        standard: 116,
+        social: 162,
+        comment: 162,
+        action: 76,
+      };
+    }
+    return {
+      date: 48,
+      standard: 102,
+      social: 146,
+      comment: 146,
+      action: 70,
+    };
+  }, [screenWidth]);
+
   const [activeMonthKey, setActiveMonthKey] = useState<string>(
     () => selectedMonthKey || getCurrentMonthKey()
   );
@@ -447,6 +487,15 @@ export default function SocialReligiousPage({
   const [savedReligion, setSavedReligion] = useState<ReligionType | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [sharingPdf, setSharingPdf] = useState<boolean>(false);
+
+  // Reporter Name & Designation State (persists across all pages/months)
+  const [reporterProfile, setReporterProfile] = useState<ReporterProfile>({
+    name: '',
+    designation: '',
+  });
+  const [reporterModalVisible, setReporterModalVisible] = useState(false);
+  const [reporterNameInput, setReporterNameInput] = useState('');
+  const [reporterDesignationInput, setReporterDesignationInput] = useState('');
 
   // Modals & Menus State
   const [religionModalVisible, setReligionModalVisible] = useState(false);
@@ -515,11 +564,44 @@ export default function SocialReligiousPage({
   const monthStoragePrefix = `@MyBudgetApp_SocialReligious_${userSuffix}_`;
   const storageKey = `${monthStoragePrefix}${activeMonthKey}`;
   const globalReligionKey = `@MyBudgetApp_SocialReligious_DefaultReligion_${userSuffix}`;
+  const globalReporterKey = `@MyBudgetApp_SocialReligious_Reporter_${userSuffix}`;
 
   const formattedBanglaMonthYear = useMemo(
     () => formatBanglaMonthYear(activeMonthKey),
     [activeMonthKey]
   );
+
+  const handleGoBack = () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/' as any);
+    }
+  };
+
+  const openReporterSettingsModal = () => {
+    setReporterNameInput(reporterProfile.name);
+    setReporterDesignationInput(reporterProfile.designation);
+    setReporterModalVisible(true);
+  };
+
+  const handleSaveReporterProfile = async () => {
+    const nextProfile: ReporterProfile = {
+      name: reporterNameInput.trim(),
+      designation: reporterDesignationInput.trim(),
+    };
+    setReporterProfile(nextProfile);
+    setReporterModalVisible(false);
+    try {
+      await AsyncStorage.setItem(
+        globalReporterKey,
+        JSON.stringify(nextProfile)
+      );
+      await saveLocalData(globalReporterKey, nextProfile);
+    } catch (error) {
+      console.error('Error saving reporter profile:', error);
+    }
+  };
 
   const createSheetForMonth = useCallback(
     (monthKey: string, religion: ReligionType): SocialReligiousSheetData => {
@@ -550,12 +632,26 @@ export default function SocialReligiousPage({
           setLoading(true);
         }
 
-        const [localData, storedGlobalReligion] = await Promise.all([
-          AsyncStorage.getItem(storageKey),
-          AsyncStorage.getItem(globalReligionKey),
-        ]);
+        const [localData, storedGlobalReligion, storedReporter] =
+          await Promise.all([
+            AsyncStorage.getItem(storageKey),
+            AsyncStorage.getItem(globalReligionKey),
+            AsyncStorage.getItem(globalReporterKey),
+          ]);
 
         if (isMountedRef && !isMountedRef.current) return;
+
+        if (storedReporter) {
+          try {
+            const parsedRep = JSON.parse(storedReporter) as ReporterProfile;
+            setReporterProfile({
+              name: parsedRep?.name || '',
+              designation: parsedRep?.designation || '',
+            });
+          } catch {
+            // ignore malformed reporter json
+          }
+        }
 
         const defaultRel =
           (storedGlobalReligion as ReligionType | null) || null;
@@ -595,7 +691,13 @@ export default function SocialReligiousPage({
         }
       }
     },
-    [storageKey, globalReligionKey, activeMonthKey, createSheetForMonth]
+    [
+      storageKey,
+      globalReligionKey,
+      globalReporterKey,
+      activeMonthKey,
+      createSheetForMonth,
+    ]
   );
 
   useEffect(() => {
@@ -993,7 +1095,6 @@ export default function SocialReligiousPage({
     return true;
   };
 
-  // ২-ধাপে কঠোর ও নির্ভরযোগ্য ডিলিট লজিক: দাওয়াতি টার্গেট তালিকা
   const executeDawatiDelete = (targetIndex: number) => {
     if (!sheetData) return;
     const currentList = Array.isArray(sheetData.dawatiTargets)
@@ -1068,7 +1169,6 @@ export default function SocialReligiousPage({
     return true;
   };
 
-  // ২-ধাপে কঠোর ও নির্ভরযোগ্য ডিলিট লজিক: কর্মী টার্গেট তালিকা
   const executeKormiDelete = (targetIndex: number) => {
     if (!sheetData) return;
     const currentList = Array.isArray(sheetData.kormiTargets)
@@ -1150,6 +1250,14 @@ export default function SocialReligiousPage({
   const currentReligionConfig = RELIGION_OPTIONS.find(
     (r) => r.key === (sheetData?.religion || savedReligion)
   );
+
+  const getColumnWidthStyle = (col: SheetColumnDef) => {
+    if (col.type === 'date') return { width: responsiveWidths.date };
+    if (col.type === 'text') return { width: responsiveWidths.comment };
+    if (col.type === 'social_dropdown')
+      return { width: responsiveWidths.social };
+    return { width: responsiveWidths.standard };
+  };
 
   const handleSharePdfReport = async () => {
     if (!sheetData) return;
@@ -1233,6 +1341,15 @@ export default function SocialReligiousPage({
           </table>`
           : '';
 
+      const reporterHtml =
+        reporterProfile.name || reporterProfile.designation
+          ? `<p style="margin:0 0 8px 0;font-size:12px;font-weight:bold;color:#0F172A;">রিপোর্টকারী: ${reporterProfile.name}${
+              reporterProfile.designation
+                ? ` (${reporterProfile.designation})`
+                : ''
+            }</p>`
+          : '';
+
       const htmlContent = `
         <!DOCTYPE html>
         <html>
@@ -1250,6 +1367,7 @@ export default function SocialReligiousPage({
           <body>
             <h2>সামাজিক ও ধর্মীয় রিপোর্ট (${formattedBanglaMonthYear})</h2>
             <p>${currentReligionConfig?.label || ''}</p>
+            ${reporterHtml}
             <table>
               <thead><tr>${headerCells}</tr></thead>
               <tbody>
@@ -1303,46 +1421,60 @@ export default function SocialReligiousPage({
 
   if (!sheetData) {
     return (
-      <SafeAreaView style={styles.centerContainer}>
-        <Ionicons name="book-outline" size={64} color="#2E7D32" />
-        <Text style={styles.emptyTitle}>সামাজিক ও ধর্মীয় রিপোর্ট</Text>
-        <Text style={styles.emptySubtitle}>
-          রিপোর্ট শুরু করতে নিচের বাটনে ক্লিক করে আপনার ধর্ম নির্বাচন করুন। একবার
-          নির্বাচন করলে সকল মাসের জন্য শিট স্বয়ংক্রিয়ভাবে তৈরি হয়ে যাবে।
-        </Text>
-        <TouchableOpacity
-          style={styles.primaryAddButton}
-          onPress={() => setReligionModalVisible(true)}
-        >
-          <Ionicons name="add-circle-outline" size={22} color="#FFF" />
-          <Text style={styles.primaryAddButtonText}>
-            নতুন শিট তৈরি করুন (Add)
-          </Text>
-        </TouchableOpacity>
+      <SafeAreaView style={styles.safeScreen}>
+        <View style={styles.emptyTopBackBar}>
+          <TouchableOpacity
+            style={styles.backBtn}
+            onPress={handleGoBack}
+            accessibilityLabel="Back"
+          >
+            <Ionicons name="arrow-back" size={22} color="#1E293B" />
+          </TouchableOpacity>
+          <Text style={styles.emptyTopBarTitle}>সামাজিক ও ধর্মীয় রিপোর্ট</Text>
+        </View>
 
-        <Modal visible={religionModalVisible} transparent animationType="slide">
-          <View style={styles.modalOverlay}>
-            <View style={styles.modalCard}>
-              <Text style={styles.modalTitle}>আপনার ধর্ম নির্বাচন করুন</Text>
-              {RELIGION_OPTIONS.map((item) => (
+        <View style={styles.centerContainer}>
+          <Ionicons name="book-outline" size={64} color="#2E7D32" />
+          <Text style={styles.emptyTitle}>সামাজিক ও ধর্মীয় রিপোর্ট</Text>
+          <Text style={styles.emptySubtitle}>
+            রিপোর্ট শুরু করতে নিচের বাটনে ক্লিক করে আপনার ধর্ম নির্বাচন করুন।
+            একবার নির্বাচন করলে সকল মাসের জন্য শিট স্বয়ংক্রিয়ভাবে তৈরি হয়ে
+            যাবে।
+          </Text>
+          <TouchableOpacity
+            style={styles.primaryAddButton}
+            onPress={() => setReligionModalVisible(true)}
+          >
+            <Ionicons name="add-circle-outline" size={22} color="#FFF" />
+            <Text style={styles.primaryAddButtonText}>
+              নতুন শিট তৈরি করুন (Add)
+            </Text>
+          </TouchableOpacity>
+
+          <Modal visible={religionModalVisible} transparent animationType="slide">
+            <View style={styles.modalOverlay}>
+              <View style={styles.modalCard}>
+                <Text style={styles.modalTitle}>আপনার ধর্ম নির্বাচন করুন</Text>
+                {RELIGION_OPTIONS.map((item) => (
+                  <TouchableOpacity
+                    key={item.key}
+                    style={styles.religionOptionBtn}
+                    onPress={() => void handleSelectReligion(item.key)}
+                  >
+                    <Text style={styles.religionOptionText}>{item.label}</Text>
+                    <Ionicons name="chevron-forward" size={20} color="#555" />
+                  </TouchableOpacity>
+                ))}
                 <TouchableOpacity
-                  key={item.key}
-                  style={styles.religionOptionBtn}
-                  onPress={() => void handleSelectReligion(item.key)}
+                  style={styles.modalCloseBtn}
+                  onPress={() => setReligionModalVisible(false)}
                 >
-                  <Text style={styles.religionOptionText}>{item.label}</Text>
-                  <Ionicons name="chevron-forward" size={20} color="#555" />
+                  <Text style={styles.modalCloseBtnText}>বাতিল</Text>
                 </TouchableOpacity>
-              ))}
-              <TouchableOpacity
-                style={styles.modalCloseBtn}
-                onPress={() => setReligionModalVisible(false)}
-              >
-                <Text style={styles.modalCloseBtnText}>বাতিল</Text>
-              </TouchableOpacity>
+              </View>
             </View>
-          </View>
-        </Modal>
+          </Modal>
+        </View>
       </SafeAreaView>
     );
   }
@@ -1357,6 +1489,14 @@ export default function SocialReligiousPage({
   return (
     <SafeAreaView style={styles.container}>
       <View style={styles.headerBar}>
+        <TouchableOpacity
+          style={styles.backBtn}
+          onPress={handleGoBack}
+          accessibilityLabel="Back"
+        >
+          <Ionicons name="arrow-back" size={21} color="#1E293B" />
+        </TouchableOpacity>
+
         <View style={{ flex: 1, marginRight: 6 }}>
           <View style={styles.headerMonthRow}>
             <TouchableOpacity
@@ -1381,10 +1521,21 @@ export default function SocialReligiousPage({
               <Ionicons name="chevron-forward" size={16} color="#1E293B" />
             </TouchableOpacity>
           </View>
+
+          {reporterProfile.name ? (
+            <Text style={styles.reporterHeaderText} numberOfLines={1}>
+              {reporterProfile.name}
+              {reporterProfile.designation
+                ? ` • ${reporterProfile.designation}`
+                : ''}
+            </Text>
+          ) : null}
+
           <Text style={styles.headerSub} numberOfLines={1}>
             {currentReligionConfig?.label}
           </Text>
         </View>
+
         <View style={styles.headerActions}>
           <TouchableOpacity
             style={styles.sharePdfBtn}
@@ -1396,7 +1547,9 @@ export default function SocialReligiousPage({
             ) : (
               <>
                 <Ionicons name="share-social-outline" size={16} color="#FFF" />
-                <Text style={styles.sharePdfBtnText}>PDF / Share</Text>
+                {!isCompactScreen && (
+                  <Text style={styles.sharePdfBtnText}>PDF / Share</Text>
+                )}
               </>
             )}
           </TouchableOpacity>
@@ -1427,18 +1580,32 @@ export default function SocialReligiousPage({
               {activeColumns.map((col) => (
                 <View
                   key={col.id}
-                  style={[
-                    styles.cellHeader,
-                    col.type === 'date' && styles.dateColWidth,
-                    col.type === 'text' && styles.commentColWidth,
-                    col.type === 'social_dropdown' && styles.socialColWidth,
-                  ]}
+                  style={[styles.cellHeader, getColumnWidthStyle(col)]}
                 >
-                  <Text style={styles.headerCellText}>{col.label}</Text>
+                  <Text
+                    style={[
+                      styles.headerCellText,
+                      isCompactScreen && { fontSize: 11 },
+                    ]}
+                  >
+                    {col.label}
+                  </Text>
                 </View>
               ))}
-              <View style={[styles.cellHeader, styles.actionColWidth]}>
-                <Text style={styles.headerCellText}>Action</Text>
+              <View
+                style={[
+                  styles.cellHeader,
+                  { width: responsiveWidths.action },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.headerCellText,
+                    isCompactScreen && { fontSize: 11 },
+                  ]}
+                >
+                  Action
+                </Text>
               </View>
             </View>
 
@@ -1452,13 +1619,11 @@ export default function SocialReligiousPage({
               >
                 {activeColumns.map((col) => {
                   const cellVal = entry.values?.[col.id];
+                  const colW = getColumnWidthStyle(col);
 
                   if (col.type === 'date') {
                     return (
-                      <View
-                        key={col.id}
-                        style={[styles.cell, styles.dateColWidth]}
-                      >
+                      <View key={col.id} style={[styles.cell, colW]}>
                         <Text style={styles.dateText}>{entry.day}</Text>
                       </View>
                     );
@@ -1469,7 +1634,7 @@ export default function SocialReligiousPage({
                     return (
                       <TouchableOpacity
                         key={col.id}
-                        style={styles.cell}
+                        style={[styles.cell, colW]}
                         activeOpacity={0.7}
                         onPress={() =>
                           handleUpdateCell(entry.day, col.id, !isChecked)
@@ -1499,7 +1664,7 @@ export default function SocialReligiousPage({
                     return (
                       <TouchableOpacity
                         key={col.id}
-                        style={[styles.cell, styles.socialColWidth]}
+                        style={[styles.cell, colW]}
                         activeOpacity={0.7}
                         onPress={() => openSocialWorkModalForDay(entry.day)}
                       >
@@ -1532,7 +1697,7 @@ export default function SocialReligiousPage({
                     return (
                       <TouchableOpacity
                         key={col.id}
-                        style={styles.cell}
+                        style={[styles.cell, colW]}
                         activeOpacity={0.7}
                         onPress={() => openQuickCellEditor(entry.day, col)}
                       >
@@ -1556,7 +1721,7 @@ export default function SocialReligiousPage({
                   return (
                     <TouchableOpacity
                       key={col.id}
-                      style={[styles.cell, styles.commentColWidth]}
+                      style={[styles.cell, colW]}
                       activeOpacity={0.7}
                       onPress={() => openQuickCellEditor(entry.day, col)}
                     >
@@ -1576,12 +1741,14 @@ export default function SocialReligiousPage({
                   );
                 })}
 
-                <View style={[styles.cell, styles.actionColWidth]}>
+                <View
+                  style={[styles.cell, { width: responsiveWidths.action }]}
+                >
                   <TouchableOpacity
                     style={styles.rowEditBtn}
                     onPress={() => handleOpenEditRow(entry.day)}
                   >
-                    <Ionicons name="create-outline" size={16} color="#1565C0" />
+                    <Ionicons name="create-outline" size={15} color="#1565C0" />
                     <Text style={styles.rowEditBtnText}>Edit</Text>
                   </TouchableOpacity>
                 </View>
@@ -1592,19 +1759,24 @@ export default function SocialReligiousPage({
               {activeColumns.map((col) => (
                 <View
                   key={col.id}
-                  style={[
-                    styles.cellFooter,
-                    col.type === 'date' && styles.dateColWidth,
-                    col.type === 'text' && styles.commentColWidth,
-                    col.type === 'social_dropdown' && styles.socialColWidth,
-                  ]}
+                  style={[styles.cellFooter, getColumnWidthStyle(col)]}
                 >
-                  <Text style={styles.footerCellText}>
+                  <Text
+                    style={[
+                      styles.footerCellText,
+                      isCompactScreen && { fontSize: 12 },
+                    ]}
+                  >
                     {monthlyTotals[col.id]}
                   </Text>
                 </View>
               ))}
-              <View style={[styles.cellFooter, styles.actionColWidth]}>
+              <View
+                style={[
+                  styles.cellFooter,
+                  { width: responsiveWidths.action },
+                ]}
+              >
                 <Text style={styles.footerCellText}>-</Text>
               </View>
             </View>
@@ -2015,6 +2187,19 @@ export default function SocialReligiousPage({
               style={styles.menuRowBtn}
               onPress={() => {
                 setSettingsMenuVisible(false);
+                openReporterSettingsModal();
+              }}
+            >
+              <Ionicons name="person-outline" size={20} color="#0F766E" />
+              <Text style={styles.menuRowText}>
+                রিপোর্টধারীর নাম ও পদবি সেটিংস
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.menuRowBtn}
+              onPress={() => {
+                setSettingsMenuVisible(false);
                 setColumnSettingsModalVisible(true);
               }}
             >
@@ -2045,9 +2230,7 @@ export default function SocialReligiousPage({
               }}
             >
               <Ionicons name="sync-outline" size={20} color="#B45309" />
-              <Text style={styles.menuRowText}>
-               আপনার নির্বাচিত ধর্ম
-              </Text>
+              <Text style={styles.menuRowText}>আপনার নির্বাচিত ধর্ম</Text>
             </TouchableOpacity>
 
             <TouchableOpacity
@@ -2058,6 +2241,61 @@ export default function SocialReligiousPage({
             </TouchableOpacity>
           </View>
         </TouchableOpacity>
+      </Modal>
+
+      {/* Reporter Name & Designation Modal */}
+      <Modal
+        visible={reporterModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setReporterModalVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>রিপোর্টধারীর নাম ও পদবি</Text>
+            <Text style={styles.modalSub}>
+              এখানে সংরক্ষিত নাম ও পদবি প্রতিটি মাসের পেজে দেখাবে।
+            </Text>
+
+            <View style={{ gap: 10 }}>
+              <Text style={styles.editModalLabel}>রিপোর্টধারীর নাম</Text>
+              <TextInput
+                style={styles.formInput}
+                placeholder="যেমন: ফিরোজ মাহমুদ"
+                value={reporterNameInput}
+                onChangeText={setReporterNameInput}
+              />
+
+              <Text style={styles.editModalLabel}>পদবি (Designation)</Text>
+              <TextInput
+                style={styles.formInput}
+                placeholder="যেমন: সদস্য / দায়িত্বশীল"
+                value={reporterDesignationInput}
+                onChangeText={setReporterDesignationInput}
+              />
+            </View>
+
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
+              <TouchableOpacity
+                style={[styles.modalCloseBtn, { flex: 1, marginTop: 0 }]}
+                onPress={() => setReporterModalVisible(false)}
+              >
+                <Text style={styles.modalCloseBtnText}>বাতিল</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.modalCloseBtn,
+                  { flex: 1, marginTop: 0, backgroundColor: '#0F766E' },
+                ]}
+                onPress={() => void handleSaveReporterProfile()}
+              >
+                <Text style={[styles.modalCloseBtnText, { color: '#FFF' }]}>
+                  সেভ করুন
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
       </Modal>
 
       {/* Religion Correction Modal */}
@@ -2627,7 +2865,31 @@ export default function SocialReligiousPage({
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#F5F7FA' },
+  safeScreen: {
+    flex: 1,
+    backgroundColor: '#F5F7FA',
+    paddingTop: Platform.OS === 'android' ? 28 : 0,
+  },
+  emptyTopBackBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    backgroundColor: '#FFF',
+    borderBottomWidth: 1,
+    borderBottomColor: '#E0E0E0',
+    gap: 10,
+  },
+  emptyTopBarTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#1E293B',
+  },
+  container: {
+    flex: 1,
+    backgroundColor: '#F5F7FA',
+    paddingTop: Platform.OS === 'android' ? 28 : 0,
+  },
   centerContainer: {
     flex: 1,
     justifyContent: 'center',
@@ -2666,11 +2928,19 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
     backgroundColor: '#FFF',
     borderBottomWidth: 1,
     borderBottomColor: '#E0E0E0',
+    gap: 8,
+  },
+  backBtn: {
+    padding: 5,
+    borderRadius: 6,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
   },
   headerMonthRow: {
     flexDirection: 'row',
@@ -2684,19 +2954,25 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#E2E8F0',
   },
-  headerTitle: { fontSize: 15.5, fontWeight: '700', color: '#1A1A1A' },
-  headerSub: {
+  headerTitle: { fontSize: 15, fontWeight: '700', color: '#1A1A1A' },
+  reporterHeaderText: {
     fontSize: 12,
+    fontWeight: '700',
+    color: '#0F766E',
+    marginTop: 2,
+  },
+  headerSub: {
+    fontSize: 11.5,
     color: '#2E7D32',
     fontWeight: '600',
-    marginTop: 3,
+    marginTop: 2,
   },
-  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   sharePdfBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: '#1565C0',
-    paddingHorizontal: 10,
+    paddingHorizontal: 9,
     paddingVertical: 7,
     borderRadius: 6,
     gap: 4,
@@ -2712,7 +2988,7 @@ const styles = StyleSheet.create({
 
   mainScroll: { flex: 1 },
   tableWrapper: {
-    margin: 12,
+    margin: 10,
     backgroundColor: '#FFF',
     borderRadius: 8,
     borderWidth: 1,
@@ -2723,9 +2999,8 @@ const styles = StyleSheet.create({
     backgroundColor: '#263238',
   },
   cellHeader: {
-    width: 112,
     paddingVertical: 10,
-    paddingHorizontal: 6,
+    paddingHorizontal: 5,
     borderRightWidth: 1,
     borderRightColor: '#37474F',
     justifyContent: 'center',
@@ -2747,19 +3022,14 @@ const styles = StyleSheet.create({
     backgroundColor: '#FAFAFA',
   },
   cell: {
-    width: 112,
     minHeight: 42,
-    paddingHorizontal: 6,
+    paddingHorizontal: 5,
     paddingVertical: 4,
     borderRightWidth: 1,
     borderRightColor: '#ECEFF1',
     justifyContent: 'center',
     alignItems: 'center',
   },
-  dateColWidth: { width: 52 },
-  socialColWidth: { width: 155 },
-  commentColWidth: { width: 155 },
-  actionColWidth: { width: 74 },
 
   dateText: { fontSize: 13, fontWeight: '700', color: '#37474F' },
   checkboxBox: {
@@ -2831,12 +3101,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 3,
     backgroundColor: '#E3F2FD',
-    paddingHorizontal: 8,
+    paddingHorizontal: 7,
     paddingVertical: 5,
     borderRadius: 5,
   },
   rowEditBtnText: {
-    fontSize: 11.5,
+    fontSize: 11,
     fontWeight: '700',
     color: '#1565C0',
   },
@@ -2848,9 +3118,8 @@ const styles = StyleSheet.create({
     borderTopColor: '#2E7D32',
   },
   cellFooter: {
-    width: 112,
     paddingVertical: 10,
-    paddingHorizontal: 6,
+    paddingHorizontal: 5,
     borderRightWidth: 1,
     borderRightColor: '#C8E6C9',
     justifyContent: 'center',
@@ -2863,7 +3132,7 @@ const styles = StyleSheet.create({
   },
 
   fitTableSection: {
-    marginHorizontal: 12,
+    marginHorizontal: 10,
     marginTop: 14,
   },
   fitTableTopBar: {
@@ -2936,13 +3205,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
   },
 
-  // নির্দিষ্ট প্রস্থের কলাম যেন Touch/Delete বাটন কোনোভাবেই চাপা না পড়ে
-  dawatiSerialW: { width: 48 },
-  dawatiNameW: { flex: 1, minWidth: 85 },
-  dawatiDateW: { width: 78 },
-  kormiSerialW: { width: 58 },
-  kormiNameW: { flex: 1, minWidth: 120 },
-  targetDeleteW: { width: 64 },
+  dawatiSerialW: { width: 46 },
+  dawatiNameW: { flex: 1, minWidth: 80 },
+  dawatiDateW: { width: 76 },
+  kormiSerialW: { width: 56 },
+  kormiNameW: { flex: 1, minWidth: 110 },
+  targetDeleteW: { width: 62 },
 
   targetDeleteActionBtn: {
     flexDirection: 'row',
@@ -3153,6 +3421,9 @@ const styles = StyleSheet.create({
     backgroundColor: '#FFF',
     borderRadius: 12,
     padding: 18,
+    maxWidth: 460,
+    width: '100%',
+    alignSelf: 'center',
   },
   modalTitle: {
     fontSize: 17,

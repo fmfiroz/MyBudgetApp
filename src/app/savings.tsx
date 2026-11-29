@@ -193,8 +193,10 @@ function getItemStateForMonth(
   activeAmount: number;
   isWithinMeyad: boolean;
   isStoppedAtTarget: boolean;
+  installmentNumber: number | null;
 } {
-  const { startAbs, endAbsExclusive, isStopped } = getPlanLifecycleInfo(item);
+  const { duration, startAbs, endAbsExclusive, isStopped } =
+    getPlanLifecycleInfo(item);
 
   const targetAbs = targetFiscalYear * 12 + targetMonthIndex;
   const inScheduledDuration =
@@ -210,11 +212,15 @@ function getItemStateForMonth(
 
   const isWithinMeyad = inScheduledDuration && !isStoppedAtTarget;
   const amtCents = safeToCents(item.amount);
+  const installmentNumber = inScheduledDuration
+    ? Math.min(duration, Math.max(1, targetAbs - startAbs + 1))
+    : null;
 
   return {
     activeAmount: isWithinMeyad ? safeFromCents(amtCents) : 0,
     isWithinMeyad,
     isStoppedAtTarget,
+    installmentNumber,
   };
 }
 
@@ -732,12 +738,14 @@ export default function SavingsScreen() {
 
   const renderMonthCellsForPlan = (plan: SavingsPlanItem) => {
     const isLoan = plan.type === 'Loan EMI';
+    const duration = Math.max(1, Math.floor(Number(plan.durationMonths) || 1));
+
     return FISCAL_MONTHS.map((month, mIdx) => {
       const st = getItemStateForMonth(plan, fiscalStartYear, mIdx);
       const statusLabel = st.isStoppedAtTarget
         ? 'Stopped'
-        : st.isWithinMeyad
-          ? `${plan.durationMonths}m`
+        : st.isWithinMeyad && st.installmentNumber !== null
+          ? `${st.installmentNumber}/${duration}`
           : 'Ended';
 
       return (
@@ -760,8 +768,7 @@ export default function SavingsScreen() {
               !st.isStoppedAtTarget &&
                 isLoan &&
                 st.isWithinMeyad && { color: '#9A3412' },
-              !st.isStoppedAtTarget &&
-                !st.isWithinMeyad && { color: '#94A3B8' },
+              !st.isStoppedAtTarget && !st.isWithinMeyad && { color: '#94A3B8' },
             ]}
           >
             {st.activeAmount > 0 ? formatMoney(st.activeAmount) : '0.00'}
@@ -932,6 +939,11 @@ export default function SavingsScreen() {
               activePlans.map((plan) => {
                 const isLoan = plan.type === 'Loan EMI';
                 const prog = computePlanProgress(plan);
+                const policyLabel = plan.policyNo
+                  ? `Policy No: ${plan.policyNo}`
+                  : isLoan
+                    ? 'Policy No: —'
+                    : 'Policy No: —';
 
                 return (
                   <TouchableOpacity
@@ -955,7 +967,7 @@ export default function SavingsScreen() {
                         {plan.name}
                       </Text>
                       <Text style={styles.descMeta} numberOfLines={1}>
-                        কিস্তি: {prog.paidMonths}/{prog.duration}
+                        {policyLabel}
                       </Text>
                       <Text style={styles.descMeta} numberOfLines={1}>
                         জমা: {formatMoney(prog.paidToDate)} • বাকি:{' '}
@@ -1130,7 +1142,7 @@ export default function SavingsScreen() {
           </View>
         </View>
 
-        {/* রেসপন্সিভ বন্ধ ও ম্যাচিউর্ড তালিকা (১ম কার্ড লেআউট ছাড়া) */}
+        {/* রেসপন্সিভ বন্ধ ও ম্যাচিউর্ড তালিকা */}
         <View style={styles.responsiveArchiveWrap}>
           <TouchableOpacity
             style={styles.responsiveArchiveHeader}
@@ -1244,6 +1256,11 @@ export default function SavingsScreen() {
 
             {selectedDetailPlan && detailProgress && (
               <View style={styles.detailCardBox}>
+                {selectedDetailPlan.policyNo ? (
+                  <Text style={styles.detailLine}>
+                    Policy No: {selectedDetailPlan.policyNo}
+                  </Text>
+                ) : null}
                 <Text style={styles.detailLine}>
                   কিস্তি: {formatMoney(selectedDetailPlan.amount)} Tk. • কিস্তির
                   সংখ্যা: {detailProgress.paidMonths}/{detailProgress.duration}
@@ -1882,7 +1899,7 @@ const styles = StyleSheet.create({
   },
   meyadTagText: {
     textAlign: 'right',
-    fontSize: 9,
+    fontSize: 9.5,
     fontWeight: '700',
     marginTop: 1,
   },

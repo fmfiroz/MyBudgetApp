@@ -25,7 +25,7 @@ const UNASSIGNED_LEGACY_DATA_KEY = '@mybudget_legacy_unassigned_v1';
 
 export type ConfirmLegacyDataImport = (dataGroupCount: number) => Promise<boolean>;
 
-const APP_DATA_PREFIXES = [
+export const APP_DATA_PREFIXES = [
   '@income_fy_',
   '@mybudget_budget_v3_',
   '@mybudget_budget_rows_meta_',
@@ -40,6 +40,7 @@ const APP_DATA_PREFIXES = [
   '@mybudget_debt_shops_',
   '@mybudget_welfare_',
   '@vehicle_',
+  '@MyBudgetApp_SocialReligious_',
   '@mybudget_dashboard_modules_',
   '@mybudget_app_language_',
 
@@ -52,7 +53,12 @@ const APP_DATA_PREFIXES = [
   '@mybudget_savings_plans_v1',
   '@mybudget_welfare_fund_v1',
   '@vehicle_logsheet_table_v7',
+  '@vehicle_saved_items_v1',
 ];
+
+export function isAppFinanceKey(key: string): boolean {
+  return APP_DATA_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
 
 export async function getAuthSession(): Promise<AuthSessionState> {
   try {
@@ -100,10 +106,7 @@ export async function clearAllLocalUserFinanceData(): Promise<void> {
     const allKeys = await AsyncStorage.getAllKeys();
 
     const keysToRemove = allKeys.filter(
-      (key) =>
-        key === PENDING_MIGRATION_KEY ||
-        key === LOCAL_DATA_OWNER_KEY ||
-        APP_DATA_PREFIXES.some((prefix) => key.startsWith(prefix))
+      (key) => key === PENDING_MIGRATION_KEY || isAppFinanceKey(key)
     );
 
     if (keysToRemove.length > 0) {
@@ -119,19 +122,17 @@ function getLocalAccountSnapshotKey(userId: string): string {
   return `${LOCAL_ACCOUNT_SNAPSHOT_PREFIX}${encodeURIComponent(userId)}`;
 }
 
-async function saveLocalAccountSnapshot(
+export async function saveLocalAccountSnapshot(
   userId: string,
   snapshot: Record<string, unknown>
 ): Promise<void> {
-  if (Object.keys(snapshot).length === 0) return;
-
   await AsyncStorage.setItem(
     getLocalAccountSnapshotKey(userId),
     JSON.stringify(snapshot)
   );
 }
 
-async function getLocalAccountSnapshot(
+export async function getLocalAccountSnapshot(
   userId: string
 ): Promise<Record<string, unknown>> {
   const raw = await AsyncStorage.getItem(getLocalAccountSnapshotKey(userId));
@@ -149,8 +150,9 @@ async function getLocalAccountSnapshot(
   }
 }
 
-async function saveGuestSnapshot(snapshot: Record<string, unknown>): Promise<void> {
-  if (Object.keys(snapshot).length === 0) return;
+export async function saveGuestSnapshot(
+  snapshot: Record<string, unknown>
+): Promise<void> {
   await AsyncStorage.setItem(GUEST_DATA_SNAPSHOT_KEY, JSON.stringify(snapshot));
 }
 
@@ -269,7 +271,9 @@ export async function startGuestSession(
     confirmLegacyDataImport
   );
   if (importedCount > 0) {
-    await hydrateLocalDataFromCloud(await getLocalAccountSnapshot(guestId));
+    const updatedGuestData = await getLocalAccountSnapshot(guestId);
+    await hydrateLocalDataFromCloud(updatedGuestData);
+    await saveGuestSnapshot(updatedGuestData);
   }
 
   return nextState;
@@ -280,7 +284,8 @@ export async function exitGuestSession(): Promise<void> {
 
   if (currentOwner === 'guest') {
     const guestData = await collectAllLocalAppData();
-    await saveGuestSnapshot(guestData);
+    const prevSnapshot = await getGuestSnapshot();
+    await saveGuestSnapshot({ ...prevSnapshot, ...guestData });
   }
 
   await clearAllLocalUserFinanceData();
@@ -311,9 +316,7 @@ export async function setRegisteredSession(params: {
 export async function collectAllLocalAppData(): Promise<Record<string, unknown>> {
   const allKeys = await AsyncStorage.getAllKeys();
 
-  const relevantKeys = allKeys.filter((key) =>
-    APP_DATA_PREFIXES.some((prefix) => key.startsWith(prefix))
-  );
+  const relevantKeys = allKeys.filter(isAppFinanceKey);
 
   if (relevantKeys.length === 0) return {};
 
@@ -345,7 +348,7 @@ export async function hydrateLocalDataFromCloud(
   const entries: [string, string][] = [];
 
   for (const [key, value] of Object.entries(cloudData)) {
-    if (!APP_DATA_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+    if (!isAppFinanceKey(key)) {
       continue;
     }
 
@@ -413,12 +416,16 @@ async function initializeUserAccount(
     currentOwner !== params.userId
   ) {
     const previousUserData = await collectAllLocalAppData();
+    const prevUserSnapshot = await getLocalAccountSnapshot(currentOwner);
     assertCurrentInitialization(params.userId, generation);
-    await saveLocalAccountSnapshot(currentOwner, previousUserData);
+    await saveLocalAccountSnapshot(currentOwner, {
+      ...prevUserSnapshot,
+      ...previousUserData,
+    });
     assertCurrentInitialization(params.userId, generation);
   }
 
-  // Guest ডেটা সংগ্রহ (সক্রিয় লোকাল ডেটা + সেভ করা Guest স্ন্যাপশট)
+  // Guest ডেটা সংগ্রহ (সক্রিয় লোকাল ডেটা + সেভ করা Guest স্ন্যাপশট)
   const [activeGuestData, savedGuestSnapshot, unownedData] =
     await Promise.all([
       wasGuest ? collectAllLocalAppData() : Promise.resolve({}),
@@ -432,6 +439,7 @@ async function initializeUserAccount(
     ...activeGuestData,
   };
 
+  // Guest স্ন্যাপশট অক্ষত রাখা হবে যাতে পরে আবার Guest লগইন করলে নিজের ডেটা দেখা যায়
   if (wasGuest && Object.keys(guestSnapshot).length > 0) {
     await saveGuestSnapshot(guestSnapshot);
     assertCurrentInitialization(params.userId, generation);
@@ -465,8 +473,8 @@ async function initializeUserAccount(
     currentOwner === params.userId ? await collectAllLocalAppData() : {};
   assertCurrentInitialization(params.userId, generation);
 
-  // Guest মোড থেকে রেজিস্টার/লগইন করলে Guest ডেটা নতুন অ্যাকাউন্টে যুক্ত হবে;
-  // অন্যথায় শুধু Registered ইউজারের নিজস্ব লোকাল/ক্লাউড ডেটাই ব্যবহৃত হবে
+  // অপশন ক: Guest মোড থেকে রেজিস্টার/লগইন করলে Guest ডেটা নতুন অ্যাকাউন্টে কপি/মাইগ্রেট হবে;
+  // অন্যথায় শুধু Registered ইউজারের নিজস্ব লোকাল/ক্লাউড ডেটাই ব্যবহৃত হবে
   const localFallback: Record<string, unknown> = {
     ...userAccountSnapshot,
     ...activeUserSnapshot,
@@ -480,7 +488,6 @@ async function initializeUserAccount(
     ...pendingChanges,
   };
 
-  // ভিন্ন ইউজার বা Guest থেকে এলে আগে লোকাল ফাইন্যান্স ডেটা পরিষ্কার করে নতুন ইউজারের ডেটা বসানো
   if (wasGuest || (currentOwner && currentOwner !== params.userId)) {
     await clearAllLocalUserFinanceData();
     assertCurrentInitialization(params.userId, generation);
@@ -500,6 +507,9 @@ async function initializeUserAccount(
   );
   assertCurrentInitialization(params.userId, generation);
 
+  await saveLocalAccountSnapshot(params.userId, restoredData);
+  assertCurrentInitialization(params.userId, generation);
+
   const syncedGuestCount = wasGuest ? Object.keys(guestSnapshot).length : 0;
 
   const shouldUploadSnapshot =
@@ -515,11 +525,7 @@ async function initializeUserAccount(
     assertCurrentInitialization(params.userId, generation);
   }
 
-  // সফলভাবে নতুন অ্যাকাউন্টে ট্রান্সফার হয়ে গেলে Guest স্ন্যাপশট মুছে ফেলা
-  if (wasGuest && syncedGuestCount > 0) {
-    await AsyncStorage.removeItem(GUEST_DATA_SNAPSHOT_KEY);
-    await AsyncStorage.removeItem(PENDING_MIGRATION_KEY);
-  }
+  await AsyncStorage.removeItem(PENDING_MIGRATION_KEY);
 
   await startFirebaseSync(params.userId);
 

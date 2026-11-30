@@ -19,14 +19,7 @@ import {
   View,
 } from 'react-native';
 import { auth } from '../firebase';
-import {
-  fetchAllFirebaseData,
-  saveSnapshotToFirebase,
-} from '../utils/firebaseSync';
-import {
-  startGuestSession,
-  syncUserAccountOnLogin,
-} from '../utils/guestAuthSync';
+import { startFirebaseSync, stopFirebaseSync } from '../utils/firebaseSync';
 
 const GOOGLE_WEB_CLIENT_ID =
   '659773105401-2pb5ef8c61qem8gqg4k5dvkh0sfeltcq.apps.googleusercontent.com';
@@ -63,36 +56,6 @@ export default function LoginScreen() {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
 
-  const confirmLegacyDataImport = (dataGroupCount: number) => {
-    const message =
-      `${dataGroupCount} unassigned local data group(s) were found on this device. ` +
-      'Their previous account cannot be determined. Import them into this account? ' +
-      'Existing cloud values will be kept when a data group conflicts.';
-
-    if (Platform.OS === 'web') {
-      return Promise.resolve(window.confirm(message));
-    }
-
-    return new Promise<boolean>((resolve) => {
-      Alert.alert(
-        'Unassigned local data',
-        message,
-        [
-          {
-            text: 'Keep separate',
-            style: 'cancel',
-            onPress: () => resolve(false),
-          },
-          {
-            text: 'Import to this account',
-            onPress: () => resolve(true),
-          },
-        ],
-        { cancelable: false }
-      );
-    });
-  };
-
   useEffect(() => {
     if (Platform.OS !== 'web' && NativeGoogleSignin) {
       try {
@@ -106,23 +69,9 @@ export default function LoginScreen() {
     }
   }, []);
 
-  const finalizeRegisteredLogin = async (user: {
-    uid: string;
-    email: string | null;
-    displayName: string | null;
-  }) => {
-    await syncUserAccountOnLogin({
-      userId: user.uid,
-      email: user.email,
-      displayName: user.displayName,
-      confirmLegacyDataImport,
-      fetchCloudDataFn: async (uid) => {
-        return await fetchAllFirebaseData(uid);
-      },
-      saveCloudDataFn: async (uid, data) => {
-        await saveSnapshotToFirebase(uid, data);
-      },
-    });
+  const finalizeRegisteredLogin = async (uid: string) => {
+    stopFirebaseSync();
+    await startFirebaseSync(uid);
   };
 
   const handleLogin = async () => {
@@ -140,12 +89,7 @@ export default function LoginScreen() {
         password
       );
 
-      await finalizeRegisteredLogin({
-        uid: userCred.user.uid,
-        email: userCred.user.email,
-        displayName: userCred.user.displayName,
-      });
-
+      await finalizeRegisteredLogin(userCred.user.uid);
       router.replace('/');
     } catch (error: unknown) {
       const firebaseErr = error as { code?: string; message?: string };
@@ -177,13 +121,7 @@ export default function LoginScreen() {
         provider.setCustomParameters({ prompt: 'select_account' });
 
         const webCred = await signInWithPopup(auth, provider);
-
-        await finalizeRegisteredLogin({
-          uid: webCred.user.uid,
-          email: webCred.user.email,
-          displayName: webCred.user.displayName,
-        });
-
+        await finalizeRegisteredLogin(webCred.user.uid);
         router.replace('/');
         return;
       }
@@ -220,12 +158,7 @@ export default function LoginScreen() {
       const googleCredential = GoogleAuthProvider.credential(idToken);
       const userCred = await signInWithCredential(auth, googleCredential);
 
-      await finalizeRegisteredLogin({
-        uid: userCred.user.uid,
-        email: userCred.user.email,
-        displayName: userCred.user.displayName,
-      });
-
+      await finalizeRegisteredLogin(userCred.user.uid);
       router.replace('/');
     } catch (error: unknown) {
       const errObj = error as { code?: string; message?: string };
@@ -239,23 +172,6 @@ export default function LoginScreen() {
       Alert.alert(
         'Google Login Failed',
         errObj?.message || 'Unable to sign in with Google.'
-      );
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleGuestLogin = async () => {
-    setLoading(true);
-
-    try {
-      await startGuestSession(confirmLegacyDataImport);
-      router.replace('/');
-    } catch (error: unknown) {
-      const errObj = error as { message?: string };
-      Alert.alert(
-        'Guest Login Failed',
-        errObj?.message || 'Unable to start guest session.'
       );
     } finally {
       setLoading(false);
@@ -344,17 +260,6 @@ export default function LoginScreen() {
             disabled={loading}
           >
             <Text style={styles.googleButtonText}>Continue with Google</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.guestButton, loading && styles.disabledButton]}
-            onPress={() => void handleGuestLogin()}
-            disabled={loading}
-          >
-            <Text style={styles.guestButtonText}>Continue as Guest</Text>
-            <Text style={styles.guestSubText}>
-              Local storage sync • Register anytime to keep data
-            </Text>
           </TouchableOpacity>
 
           <View style={styles.signupRow}>
@@ -471,27 +376,6 @@ const styles = StyleSheet.create({
     color: '#172554',
     fontSize: 16,
     fontWeight: '700',
-  },
-  guestButton: {
-    marginTop: 12,
-    paddingVertical: 11,
-    paddingHorizontal: 14,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#93C5FD',
-    backgroundColor: '#EFF6FF',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  guestButtonText: {
-    color: '#1D4ED8',
-    fontSize: 15.5,
-    fontWeight: '700',
-  },
-  guestSubText: {
-    color: '#475569',
-    fontSize: 11,
-    marginTop: 2,
   },
   disabledButton: { opacity: 0.6 },
   buttonText: {

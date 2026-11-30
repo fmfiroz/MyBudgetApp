@@ -1,6 +1,11 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Link, useRouter } from 'expo-router';
-import { createUserWithEmailAndPassword, updateProfile } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  GoogleAuthProvider,
+  signInWithCredential,
+  signInWithPopup,
+  updateProfile,
+} from 'firebase/auth';
 import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -15,15 +20,35 @@ import {
   View,
 } from 'react-native';
 import { auth } from '../firebase';
-import {
-  fetchAllFirebaseData,
-  saveSnapshotToFirebase,
-} from '../utils/firebaseSync';
-import {
-  getGuestSnapshot,
-  isGuestModeActive,
-  syncUserAccountOnLogin,
-} from '../utils/guestAuthSync';
+import { startFirebaseSync, stopFirebaseSync } from '../utils/firebaseSync';
+
+const GOOGLE_WEB_CLIENT_ID =
+  '659773105401-2pb5ef8c61qem8gqg4k5dvkh0sfeltcq.apps.googleusercontent.com';
+
+interface NativeGoogleSigninModule {
+  configure: (config: { webClientId: string; offlineAccess?: boolean }) => void;
+  hasPlayServices: (opts?: { showPlayServicesUpdateDialog?: boolean }) => Promise<boolean>;
+  signOut: () => Promise<null>;
+  signIn: () => Promise<{
+    type?: string;
+    idToken?: string | null;
+    data?: { idToken?: string | null };
+  }>;
+}
+
+let NativeGoogleSignin: NativeGoogleSigninModule | null = null;
+let nativeStatusCodes: Record<string, string> | null = null;
+
+if (Platform.OS !== 'web') {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const googleSignInPkg = require('@react-native-google-signin/google-signin');
+    NativeGoogleSignin = googleSignInPkg.GoogleSignin as NativeGoogleSigninModule;
+    nativeStatusCodes = googleSignInPkg.statusCodes as Record<string, string>;
+  } catch (e) {
+    console.log('GoogleSignin native module unavailable:', e);
+  }
+}
 
 export default function RegisterScreen() {
   const router = useRouter();
@@ -33,57 +58,24 @@ export default function RegisterScreen() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [isGuestSession, setIsGuestSession] = useState(false);
-  const [guestItemCount, setGuestItemCount] = useState(0);
 
   useEffect(() => {
-    let active = true;
-    const checkGuestStatus = async () => {
+    if (Platform.OS !== 'web' && NativeGoogleSignin) {
       try {
-        const [guestActive, savedGuest] = await Promise.all([
-          isGuestModeActive(),
-          getGuestSnapshot(),
-        ]);
-        if (!active) return;
-        setIsGuestSession(guestActive);
-        setGuestItemCount(Object.keys(savedGuest).length);
-      } catch {
-        if (!active) return;
-        setIsGuestSession(false);
-        setGuestItemCount(0);
+        NativeGoogleSignin.configure({
+          webClientId: GOOGLE_WEB_CLIENT_ID,
+          offlineAccess: true,
+        });
+      } catch (e) {
+        console.log('GoogleSignin configure warning:', e);
       }
-    };
-    void checkGuestStatus();
-    return () => {
-      active = false;
-    };
+    }
   }, []);
 
-  const confirmLegacyDataImport = (dataGroupCount: number) => {
-    if (isGuestSession) {
-      return Promise.resolve(true);
-    }
-
-    const message =
-      `${dataGroupCount} unassigned local data group(s) were found on this device. ` +
-      'Their previous account cannot be determined. Import them into this account? ' +
-      'Existing cloud values will be kept when a data group conflicts.';
-
-    if (Platform.OS === 'web') {
-      return Promise.resolve(window.confirm(message));
-    }
-
-    return new Promise<boolean>((resolve) => {
-      Alert.alert(
-        'Unassigned local data',
-        message,
-        [
-          { text: 'Keep separate', style: 'cancel', onPress: () => resolve(false) },
-          { text: 'Import to this account', onPress: () => resolve(true) },
-        ],
-        { cancelable: false }
-      );
-    });
+  const completeAccountSetup = async (uid: string) => {
+    stopFirebaseSync();
+    await startFirebaseSync(uid);
+    router.replace('/');
   };
 
   const handleRegister = async () => {
@@ -108,6 +100,7 @@ export default function RegisterScreen() {
     setLoading(true);
 
     try {
+      const trimmedName = name.trim();
       const credential = await createUserWithEmailAndPassword(
         auth,
         email.trim(),
@@ -115,34 +108,12 @@ export default function RegisterScreen() {
       );
 
       await updateProfile(credential.user, {
-        displayName: name.trim(),
+        displayName: trimmedName,
       });
+      await credential.user.reload();
 
-      const result = await syncUserAccountOnLogin({
-        userId: credential.user.uid,
-        email: credential.user.email,
-        displayName: name.trim(),
-        confirmLegacyDataImport,
-        fetchCloudDataFn: async (uid) => {
-          return await fetchAllFirebaseData(uid);
-        },
-        saveCloudDataFn: async (uid, data) => {
-          await saveSnapshotToFirebase(uid, data);
-        },
-      });
-
-      await AsyncStorage.removeItem('@mybudget_pending_guest_migration_v1');
-      setIsGuestSession(false);
-
-      if (result.syncedGuestCount > 0) {
-        Alert.alert(
-          'Account Created & Data Transferred',
-          'Your Guest data has been transferred to your new registered account.',
-          [{ text: 'Continue', onPress: () => router.replace('/') }]
-        );
-      } else {
-        router.replace('/');
-      }
+      const freshUser = auth.currentUser || credential.user;
+      await completeAccountSetup(freshUser.uid);
     } catch (error: any) {
       const messages: Record<string, string> = {
         'auth/email-already-in-use': 'This email is already registered.',
@@ -153,7 +124,68 @@ export default function RegisterScreen() {
 
       Alert.alert(
         'Registration Failed',
-        messages[error.code] || error.message || 'Unable to create account.'
+        messages[error?.code] || error?.message || 'Unable to create account.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleGoogleRegister = async () => {
+    setLoading(true);
+
+    try {
+      if (Platform.OS === 'web') {
+        const provider = new GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: 'select_account' });
+        const webCred = await signInWithPopup(auth, provider);
+        await completeAccountSetup(webCred.user.uid);
+        return;
+      }
+
+      if (!NativeGoogleSignin) {
+        throw new Error(
+          'Google Sign-In native module is not available in this build.'
+        );
+      }
+
+      await NativeGoogleSignin.hasPlayServices({
+        showPlayServicesUpdateDialog: true,
+      });
+
+      try {
+        await NativeGoogleSignin.signOut();
+      } catch {
+        // Ignore if no previous session
+      }
+
+      const signInResult = await NativeGoogleSignin.signIn();
+      if (signInResult?.type === 'cancelled') {
+        return;
+      }
+
+      const idToken =
+        signInResult?.data?.idToken ?? signInResult?.idToken ?? null;
+
+      if (!idToken) {
+        throw new Error('Google ID Token পাওয়া যায়নি।');
+      }
+
+      const googleCredential = GoogleAuthProvider.credential(idToken);
+      const userCred = await signInWithCredential(auth, googleCredential);
+      await completeAccountSetup(userCred.user.uid);
+    } catch (error: unknown) {
+      const errObj = error as { code?: string; message?: string };
+      if (
+        nativeStatusCodes &&
+        errObj?.code === nativeStatusCodes.SIGN_IN_CANCELLED
+      ) {
+        return;
+      }
+
+      Alert.alert(
+        'Google Sign-Up Failed',
+        errObj?.message || 'Unable to continue with Google.'
       );
     } finally {
       setLoading(false);
@@ -173,23 +205,22 @@ export default function RegisterScreen() {
           <Text style={styles.logo}>My Budget</Text>
           <Text style={styles.heading}>Create Account</Text>
           <Text style={styles.subtitle}>
-            {isGuestSession
-              ? 'Register a new account now to transfer your Guest entries safely.'
-              : 'Start managing your finances today. Your local data will stay synced.'}
+            Start managing your finances today. Your data stays synced with your account.
           </Text>
 
-          {isGuestSession && (
-            <View style={styles.guestBanner}>
-              <Text style={styles.guestBannerTitle}>
-                Guest Mode Active — Transfer to Registered Account
-              </Text>
-              <Text style={styles.guestBannerText}>
-                {guestItemCount > 0
-                  ? `${guestItemCount} saved Guest data group(s) are ready to transfer into your new account.`
-                  : 'Any entries you made as a Guest will be transferred to your new account upon registration.'}
-              </Text>
-            </View>
-          )}
+          <TouchableOpacity
+            style={[styles.googleButton, loading && styles.disabledButton]}
+            onPress={() => void handleGoogleRegister()}
+            disabled={loading}
+          >
+            <Text style={styles.googleButtonText}>Continue with Google</Text>
+          </TouchableOpacity>
+
+          <View style={styles.dividerRow}>
+            <View style={styles.dividerLine} />
+            <Text style={styles.dividerText}>OR WITH EMAIL</Text>
+            <View style={styles.dividerLine} />
+          </View>
 
           <Text style={styles.label}>Full Name</Text>
           <TextInput
@@ -245,11 +276,7 @@ export default function RegisterScreen() {
             {loading ? (
               <ActivityIndicator color="#FFFFFF" />
             ) : (
-              <Text style={styles.buttonText}>
-                {isGuestSession
-                  ? 'Register & Transfer Guest Data'
-                  : 'Create Account & Sync Data'}
-              </Text>
+              <Text style={styles.buttonText}>Create Account & Sync Data</Text>
             )}
           </TouchableOpacity>
 
@@ -273,7 +300,7 @@ const styles = StyleSheet.create({
     color: '#2563EB',
     fontSize: 24,
     fontWeight: 'bold',
-    marginBottom: 20,
+    marginBottom: 16,
   },
   heading: { fontSize: 25, fontWeight: 'bold', color: '#172554' },
   subtitle: {
@@ -282,24 +309,35 @@ const styles = StyleSheet.create({
     marginBottom: 16,
     lineHeight: 20,
   },
-  guestBanner: {
-    backgroundColor: '#EFF6FF',
-    borderWidth: 1,
-    borderColor: '#BFDBFE',
+  googleButton: {
+    height: 52,
     borderRadius: 12,
-    padding: 12,
-    marginBottom: 14,
+    borderWidth: 1,
+    borderColor: '#93C5FD',
+    backgroundColor: '#EFF6FF',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  guestBannerTitle: {
-    color: '#1E3A8A',
+  googleButtonText: {
+    color: '#1D4ED8',
+    fontSize: 15,
     fontWeight: '700',
-    fontSize: 13.5,
-    marginBottom: 3,
   },
-  guestBannerText: {
-    color: '#1E40AF',
-    fontSize: 12,
-    lineHeight: 17,
+  dividerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginVertical: 16,
+  },
+  dividerLine: {
+    flex: 1,
+    height: 1,
+    backgroundColor: '#E2E8F0',
+  },
+  dividerText: {
+    marginHorizontal: 10,
+    color: '#64748B',
+    fontSize: 11.5,
+    fontWeight: '700',
   },
   label: {
     color: '#334155',
@@ -332,7 +370,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#2563EB',
     alignItems: 'center',
     justifyContent: 'center',
-    marginTop: 28,
+    marginTop: 24,
   },
   disabledButton: { opacity: 0.6 },
   buttonText: { color: '#FFFFFF', fontSize: 16, fontWeight: 'bold' },

@@ -3,10 +3,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { GoogleSignin } from '@react-native-google-signin/google-signin';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
+  Animated,
   DeviceEventEmitter,
+  Dimensions,
   Image,
   Modal,
   Platform,
@@ -19,11 +22,6 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth } from '../firebase';
 import { saveLocalData, stopFirebaseSync } from '../utils/firebaseSync';
-import {
-  AuthSessionState,
-  exitGuestSession,
-  getAuthSession,
-} from '../utils/guestAuthSync';
 
 export type AppLanguage = 'en' | 'bn';
 
@@ -31,9 +29,12 @@ export interface DashboardModuleItem {
   id: string;
   titleEn: string;
   titleBn: string;
+  descEn: string;
+  descBn: string;
   icon: string;
   route: string;
   color: string;
+  softBg: string;
   defaultEnabled: boolean;
 }
 
@@ -47,72 +48,96 @@ export const ALL_DASHBOARD_MODULES: DashboardModuleItem[] = [
     id: 'budget',
     titleEn: 'Budget',
     titleBn: 'বাজেট',
+    descEn: 'Monthly & annual plan',
+    descBn: 'মাসিক ও বার্ষিক পরিকল্পনা',
     icon: '📊',
     route: '/budget',
-    color: '#2563eb',
+    color: '#2563EB',
+    softBg: '#EFF6FF',
     defaultEnabled: true,
   },
   {
     id: 'shop-debt',
     titleEn: 'Shop Debt',
     titleBn: 'দোকানের ধার',
+    descEn: 'Dhar & shop ledger',
+    descBn: 'বাকি ও মহাজনের হিসাব',
     icon: '📒',
     route: '/shop-debt',
-    color: '#0891b2',
+    color: '#0891B2',
+    softBg: '#ECFEFF',
     defaultEnabled: true,
   },
   {
     id: 'savings',
     titleEn: 'Savings',
     titleBn: 'সঞ্চয় ও পলিসি',
+    descEn: 'Plans & EMI tracking',
+    descBn: 'সঞ্চয় স্কিম ও কিস্তি',
     icon: '🏦',
     route: '/savings',
     color: '#059669',
+    softBg: '#ECFDF5',
     defaultEnabled: true,
   },
   {
     id: 'income',
     titleEn: 'Income',
     titleBn: 'আয় ও বেতন',
+    descEn: 'Salary & daily income',
+    descBn: 'বেতন ও দৈনিক আয়',
     icon: '💰',
     route: '/income',
-    color: '#16a34a',
+    color: '#16A34A',
+    softBg: '#F0FDF4',
     defaultEnabled: true,
   },
   {
     id: 'reports',
     titleEn: 'Reports',
     titleBn: 'রিপোর্টস',
+    descEn: 'Insights & summaries',
+    descBn: 'সামারি ও বিশ্লেষণ',
     icon: '📈',
     route: '/reports',
-    color: '#4f46e5',
+    color: '#4F46E5',
+    softBg: '#EEF2FF',
     defaultEnabled: true,
   },
   {
     id: 'social-religious',
     titleEn: 'Social & Religious Activity',
     titleBn: 'সামাজিক ও ধর্মীয় কার্যক্রম',
+    descEn: 'Daily & monthly log',
+    descBn: 'দৈনিক ও মাসিক শিট',
     icon: '🤝',
     route: '/social-religious',
-    color: '#7c3aed',
+    color: '#7C3AED',
+    softBg: '#F5F3FF',
     defaultEnabled: false,
   },
   {
     id: 'welfare',
     titleEn: 'Welfare',
     titleBn: 'কল্যাণ তহবিল',
+    descEn: 'Fund & loan returns',
+    descBn: 'তহবিল ও ঋণ ফেরত',
     icon: '❤️',
     route: '/welfare',
-    color: '#db2777',
+    color: '#DB2777',
+    softBg: '#FDF2F8',
     defaultEnabled: false,
   },
   {
     id: 'vehicle-expense',
     titleEn: "Vehicle's Fuel & Maintenance Expense",
     titleBn: 'যানবাহনের তেল ও রক্ষণাবেক্ষণ খরচ',
+    descEn: 'Fuel & service log',
+    descBn: 'ফুয়েল ও সার্ভিসিং হিসাব',
     icon: '🏍️',
     route: '/vehicle-expense',
-    color: '#ea580c',
+    color: '#EA580C',
+    softBg: '#FFF7ED',
     defaultEnabled: false,
   },
 ];
@@ -121,26 +146,124 @@ export const DEFAULT_ENABLED_MODULE_IDS: string[] = ALL_DASHBOARD_MODULES.filter
   (m) => m.defaultEnabled
 ).map((m) => m.id);
 
+function normalizePhotoUrl(rawUrl?: string | null): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('googleusercontent.com')) {
+    if (/=s\d+-c/.test(trimmed)) {
+      return trimmed.replace(/=s\d+-c/, '=s200-c');
+    }
+    if (!trimmed.includes('=')) {
+      return `${trimmed}=s200-c`;
+    }
+  }
+  return trimmed;
+}
+
+function getInitials(name?: string | null, email?: string | null): string {
+  const source = (name || email || 'U').trim();
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0] ?? ''}${parts[1][0] ?? ''}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
+const DRAWER_WIDTH = Math.min(345, Math.round(Dimensions.get('window').width * 0.83));
+
 export default function HomeScreen() {
   const router = useRouter();
   const [lang, setLang] = useState<AppLanguage>('bn');
   const [enabledModuleIds, setEnabledModuleIds] = useState<string[]>(
     DEFAULT_ENABLED_MODULE_IDS
   );
-  const [session, setSession] = useState<AuthSessionState>({
-    mode: null,
-    userId: null,
-    updatedAt: '',
-  });
   const [authUser, setAuthUser] = useState<User | null>(auth.currentUser);
+  const [cachedPhotoUrl, setCachedPhotoUrl] = useState<string | null>(null);
   const [drawerVisible, setDrawerVisible] = useState<boolean>(false);
   const [loggingOut, setLoggingOut] = useState<boolean>(false);
   const [switchingLang, setSwitchingLang] = useState<boolean>(false);
   const [imageError, setImageError] = useState<boolean>(false);
+  const [imageLoading, setImageLoading] = useState<boolean>(false);
+
+  const slideAnim = useRef(new Animated.Value(-DRAWER_WIDTH)).current;
+  const backdropAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
+    if (drawerVisible) {
+      slideAnim.setValue(-DRAWER_WIDTH);
+      backdropAnim.setValue(0);
+      Animated.parallel([
+        Animated.timing(slideAnim, {
+          toValue: 0,
+          duration: 240,
+          useNativeDriver: true,
+        }),
+        Animated.timing(backdropAnim, {
+          toValue: 1,
+          duration: 220,
+          useNativeDriver: true,
+        }),
+      ]).start();
+    }
+  }, [drawerVisible, slideAnim, backdropAnim]);
+
+  const closeDrawerWithSlide = useCallback(
+    (afterClose?: () => void) => {
+      Animated.parallel([
+        Animated.timing(slideAnim, {
+          toValue: -DRAWER_WIDTH,
+          duration: 200,
+          useNativeDriver: true,
+        }),
+        Animated.timing(backdropAnim, {
+          toValue: 0,
+          duration: 180,
+          useNativeDriver: true,
+        }),
+      ]).start(({ finished }) => {
+        if (finished || true) {
+          setDrawerVisible(false);
+          if (afterClose) {
+            afterClose();
+          }
+        }
+      });
+    },
+    [slideAnim, backdropAnim]
+  );
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setAuthUser(user);
+      const providerPhoto = user?.providerData?.find(
+        (p) => p?.photoURL
+      )?.photoURL;
+      const resolved = normalizePhotoUrl(
+        user?.photoURL || providerPhoto || null
+      );
+
+      if (resolved) {
+        setCachedPhotoUrl(resolved);
+        try {
+          const rawSession = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
+          const parsed = rawSession ? JSON.parse(rawSession) : {};
+          await AsyncStorage.setItem(
+            SESSION_STORAGE_KEY,
+            JSON.stringify({ ...parsed, photoURL: resolved })
+          );
+        } catch {
+          // ignore storage error
+        }
+      } else {
+        try {
+          const rawSession = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
+          const parsed = rawSession ? JSON.parse(rawSession) : null;
+          setCachedPhotoUrl(normalizePhotoUrl(parsed?.photoURL || null));
+        } catch {
+          setCachedPhotoUrl(null);
+        }
+      }
     });
     return () => unsubscribe();
   }, []);
@@ -159,13 +282,10 @@ export default function HomeScreen() {
 
   const loadDashboardPrefs = useCallback(async () => {
     try {
-      const [savedLang, savedModules, currentSession] = await Promise.all([
+      const [savedLang, savedModules] = await Promise.all([
         AsyncStorage.getItem(LANGUAGE_STORAGE_KEY),
         AsyncStorage.getItem(DASHBOARD_ENABLED_MODULES_KEY),
-        getAuthSession(),
       ]);
-
-      setSession(currentSession);
 
       if (savedLang === 'en' || savedLang === 'bn') {
         setLang(savedLang);
@@ -196,8 +316,7 @@ export default function HomeScreen() {
 
   const handleToggleLanguage = async (targetLang?: AppLanguage) => {
     if (switchingLang) return;
-    const nextLang: AppLanguage =
-      targetLang || (lang === 'bn' ? 'en' : 'bn');
+    const nextLang: AppLanguage = targetLang || (lang === 'bn' ? 'en' : 'bn');
     if (nextLang === lang) return;
 
     setSwitchingLang(true);
@@ -218,23 +337,16 @@ export default function HomeScreen() {
   }, [enabledModuleIds]);
 
   const navigateFromDrawer = (route: string) => {
-    setDrawerVisible(false);
-    router.push(route as never);
+    closeDrawerWithSlide(() => {
+      router.push(route as never);
+    });
   };
-
-  const isGuestMode = !authUser && session.mode === 'guest';
 
   const performLogout = async () => {
     try {
       setLoggingOut(true);
       setDrawerVisible(false);
       stopFirebaseSync();
-
-      if (isGuestMode) {
-        await exitGuestSession();
-        router.replace('/login');
-        return;
-      }
 
       if (Platform.OS !== 'web') {
         try {
@@ -264,11 +376,8 @@ export default function HomeScreen() {
   const handleLogout = () => {
     if (loggingOut) return;
 
-    const confirmMsg = isGuestMode
-      ? lang === 'bn'
-        ? 'Guest সেশন থেকে বের হতে চান? (লোকাল ডেটা ফোনে সুরক্ষিত থাকবে)'
-        : 'Exit Guest session? (Your local data stays saved on this device)'
-      : lang === 'bn'
+    const confirmMsg =
+      lang === 'bn'
         ? 'আপনি কি অ্যাকাউন্ট থেকে Logout করতে চান?'
         : 'Are you sure you want to logout from your account?';
 
@@ -277,10 +386,10 @@ export default function HomeScreen() {
         void performLogout();
       }
     } else {
-      Alert.alert(isGuestMode ? 'Exit Guest' : 'Logout', confirmMsg, [
+      Alert.alert('Logout', confirmMsg, [
         { text: lang === 'bn' ? 'বাতিল' : 'Cancel', style: 'cancel' },
         {
-          text: isGuestMode ? 'Exit' : 'Logout',
+          text: 'Logout',
           style: 'destructive',
           onPress: () => void performLogout(),
         },
@@ -289,130 +398,188 @@ export default function HomeScreen() {
   };
 
   const displayName =
-    authUser?.displayName ||
-    session.displayName ||
-    (isGuestMode
-      ? lang === 'bn'
-        ? 'গেস্ট ইউজার'
-        : 'Guest User'
-      : authUser?.email?.split('@')[0] || 'User');
+    authUser?.displayName || authUser?.email?.split('@')[0] || 'User';
 
-  const displaySub =
-    authUser?.email ||
-    session.email ||
-    (isGuestMode
-      ? lang === 'bn'
-        ? 'লোকাল স্টোরেজে সিঙ্ক হচ্ছে'
-        : 'Synced in Local Storage'
-      : '');
+  const displaySub = authUser?.email || '';
 
-  const avatarPhotoUrl =
-    authUser?.photoURL ||
-    (session as AuthSessionState & { photoURL?: string | null }).photoURL ||
-    null;
+  const avatarPhotoUrl = useMemo(() => {
+    const providerPhoto = authUser?.providerData?.find(
+      (p) => p?.photoURL
+    )?.photoURL;
+    return normalizePhotoUrl(
+      authUser?.photoURL || providerPhoto || cachedPhotoUrl
+    );
+  }, [authUser?.photoURL, authUser?.providerData, cachedPhotoUrl]);
 
   useEffect(() => {
     setImageError(false);
+    setImageLoading(false);
   }, [avatarPhotoUrl]);
+
+  const userInitials = useMemo(
+    () => getInitials(displayName, authUser?.email),
+    [displayName, authUser?.email]
+  );
+
+  const renderUserAvatar = (size: number, fontSize: number) => {
+    const showPhoto = Boolean(avatarPhotoUrl) && !imageError;
+
+    return (
+      <View
+        style={[
+          styles.avatarCircle,
+          { width: size, height: size, borderRadius: size / 2 },
+        ]}
+      >
+        {showPhoto && avatarPhotoUrl ? (
+          <>
+            <Image
+              key={`${avatarPhotoUrl}-${size}`}
+              source={{ uri: avatarPhotoUrl }}
+              referrerPolicy="no-referrer"
+              style={{ width: size, height: size, borderRadius: size / 2 }}
+              resizeMode="cover"
+              onLoad={() => setImageLoading(false)}
+              onError={() => {
+                setImageLoading(false);
+                setImageError(true);
+              }}
+            />
+            {imageLoading && (
+              <View style={styles.avatarLoaderOverlay}>
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              </View>
+            )}
+          </>
+        ) : (
+          <Text style={[styles.avatarInitialsText, { fontSize }]}>
+            {userInitials}
+          </Text>
+        )}
+      </View>
+    );
+  };
 
   return (
     <SafeAreaView style={styles.container}>
+      {/* Top Bar: বাঁদিকে মেনু বাটনের জায়গায় প্রোফাইল ছবি */}
       <View style={styles.topBar}>
         <TouchableOpacity
-          style={styles.menuTriggerBtn}
+          style={styles.topProfileTriggerBtn}
           onPress={() => setDrawerVisible(true)}
           accessibilityLabel="Open Navigation Drawer"
-          activeOpacity={0.75}
+          activeOpacity={0.8}
         >
-          <Ionicons name="menu" size={24} color="#0F172A" />
+          {renderUserAvatar(40, 14)}
         </TouchableOpacity>
 
         <View style={styles.brandTitleWrap}>
           <Text style={styles.brandTitle}>
             {lang === 'bn' ? 'আমার বাজেট' : 'My Budget'}
           </Text>
-          <Text style={styles.brandSubtitle}>
-            {isGuestMode
-              ? lang === 'bn'
-                ? 'Guest মোড • লোকাল সিঙ্ক'
-                : 'Guest Mode • Local Sync'
-              : lang === 'bn'
-                ? 'পার্সোনাল ফিন্যান্স ড্যাশবোর্ড'
-                : 'Personal Finance Dashboard'}
-          </Text>
+          <View style={styles.statusRow}>
+            <View style={[styles.statusDot, { backgroundColor: '#10B981' }]} />
+            <Text style={styles.brandSubtitle} numberOfLines={1}>
+              {lang === 'bn' ? 'ক্লাউড সিঙ্ক সক্রিয়' : 'Cloud Sync Active'}
+            </Text>
+          </View>
         </View>
 
-        <View style={{ width: 40 }} />
+        <TouchableOpacity
+          style={styles.topLangBtn}
+          onPress={() => void handleToggleLanguage()}
+          disabled={switchingLang}
+          activeOpacity={0.8}
+        >
+          <Ionicons name="language" size={14} color="#1E293B" />
+          <Text style={styles.topLangBtnText}>
+            {lang === 'bn' ? 'EN' : 'বাং'}
+          </Text>
+        </TouchableOpacity>
       </View>
 
       <ScrollView
         contentContainerStyle={styles.scrollContainer}
         showsVerticalScrollIndicator={false}
       >
-        {isGuestMode && (
-          <View style={styles.guestBannerCard}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.guestBannerTitle}>
+        {/* Hero Workspace Card */}
+        <View style={styles.heroCard}>
+          <View style={styles.heroTopRow}>
+            <View style={styles.heroBadge}>
+              <Ionicons name="sparkles" size={13} color="#93C5FD" />
+              <Text style={styles.heroBadgeText}>
                 {lang === 'bn'
-                  ? 'আপনি Guest Mode-এ আছেন'
-                  : 'You are using Guest Mode'}
-              </Text>
-              <Text style={styles.guestBannerDesc}>
-                {lang === 'bn'
-                  ? 'সব ডেটা লোকাল স্টোরেজে সেভ হচ্ছে। রেজিস্ট্রেশন করলে আপনার লোকাল ডেটা নতুন অ্যাকাউন্টে ট্রান্সফার হবে।'
-                  : 'All data is saved locally. Register anytime to transfer your local data to a new account.'}
+                  ? 'স্মার্ট ফিন্যান্স ওয়ার্কস্পেস'
+                  : 'Smart Finance Workspace'}
               </Text>
             </View>
+
             <TouchableOpacity
-              style={styles.guestRegisterBtn}
-              onPress={() => router.push('/register' as never)}
+              style={styles.heroLangPill}
+              onPress={() => void handleToggleLanguage()}
+              disabled={switchingLang}
+              activeOpacity={0.8}
             >
-              <Text style={styles.guestRegisterBtnText}>
-                {lang === 'bn' ? 'রেজিস্টার' : 'Register'}
+              <Ionicons name="language" size={13} color="#E2E8F0" />
+              <Text style={styles.heroLangPillText}>
+                {lang === 'bn' ? 'English' : 'বাংলা'}
               </Text>
             </TouchableOpacity>
           </View>
-        )}
 
-        <View style={styles.heroCard}>
-          <View style={styles.heroBadge}>
-            <Ionicons name="sparkles" size={13} color="#1D4ED8" />
-            <Text style={styles.heroBadgeText}>
-              {lang === 'bn'
-                ? 'স্মার্ট ফিন্যান্স ওয়ার্কস্পেস'
-                : 'Smart Finance Workspace'}
-            </Text>
-          </View>
           <Text style={styles.heroHeading}>
             {lang === 'bn'
-              ? 'আয়, বাজেট, সঞ্চয় ও ধারের হিসাব এক জায়গায়'
+              ? 'আয়, বাজেট, সঞ্চয় ও ধারের হিসাব এক জায়গায়'
               : 'Track Income, Budget, Savings & Debts'}
           </Text>
           <Text style={styles.heroDesc}>
             {lang === 'bn'
-              ? 'অতিরিক্ত মডিউল যোগ বা সরাতে Settings ব্যবহার করুন।'
-              : 'Use Settings to add or remove extra dashboard modules.'}
+              ? 'সহজ ও গোছানো ড্যাশবোর্ড থেকে প্রতিটি হিসাব পরিচালনা করুন। প্রয়োজনমতো মডিউল কাস্টমাইজ করুন Settings থেকে।'
+              : 'Manage every financial record cleanly. Customize visible modules anytime in Settings.'}
           </Text>
+
+          <View style={styles.heroStatsStrip}>
+            <View style={styles.heroStatItem}>
+              <Text style={styles.heroStatValue}>{visibleMenuItems.length}</Text>
+              <Text style={styles.heroStatLabel}>
+                {lang === 'bn' ? 'সক্রিয় মডিউল' : 'Active Modules'}
+              </Text>
+            </View>
+            <View style={styles.heroStatDivider} />
+            <TouchableOpacity
+              style={styles.heroStatAction}
+              onPress={() => router.push('/settings' as never)}
+              activeOpacity={0.8}
+            >
+              <Ionicons name="options-outline" size={16} color="#93C5FD" />
+              <Text style={styles.heroStatActionText}>
+                {lang === 'bn' ? 'মডিউল কাস্টমাইজ' : 'Customize'}
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
 
+        {/* Modules Grid */}
         <View style={styles.sectionContainer}>
           <View style={styles.sectionHeaderRow}>
             <Text style={styles.sectionTitle}>
               {lang === 'bn' ? 'হিসাবের মডিউলসমূহ' : 'Finance Modules'}
             </Text>
             <Text style={styles.sectionCount}>
-              {visibleMenuItems.length} {lang === 'bn' ? 'টি মডিউল' : 'modules'}
+              {visibleMenuItems.length} {lang === 'bn' ? 'টি সক্রিয়' : 'active'}
             </Text>
           </View>
 
           <View style={styles.menuGrid}>
             {visibleMenuItems.map((item) => {
               const titleText = lang === 'bn' ? item.titleBn : item.titleEn;
+              const descText = lang === 'bn' ? item.descBn : item.descEn;
+
               return (
                 <TouchableOpacity
                   key={item.route}
                   style={styles.menuCard}
-                  activeOpacity={0.78}
+                  activeOpacity={0.8}
                   onPress={() => router.push(item.route as never)}
                 >
                   <View
@@ -425,25 +592,37 @@ export default function HomeScreen() {
                   <View
                     style={[
                       styles.iconContainer,
-                      { backgroundColor: `${item.color}16` },
+                      { backgroundColor: item.softBg },
                     ]}
                   >
                     <Text style={styles.menuIcon}>{item.icon}</Text>
                   </View>
 
-                  <Text style={styles.menuTitle} numberOfLines={2}>
-                    {titleText}
-                  </Text>
+                  <View style={{ gap: 3, marginTop: 10 }}>
+                    <Text style={styles.menuTitle} numberOfLines={2}>
+                      {titleText}
+                    </Text>
+                    <Text style={styles.menuDesc} numberOfLines={1}>
+                      {descText}
+                    </Text>
+                  </View>
 
                   <View style={styles.cardFooterHint}>
                     <Text style={[styles.openText, { color: item.color }]}>
                       {lang === 'bn' ? 'খুলুন' : 'Open'}
                     </Text>
-                    <Ionicons
-                      name="chevron-forward"
-                      size={15}
-                      color={item.color}
-                    />
+                    <View
+                      style={[
+                        styles.cardArrowCircle,
+                        { backgroundColor: item.softBg },
+                      ]}
+                    >
+                      <Ionicons
+                        name="chevron-forward"
+                        size={13}
+                        color={item.color}
+                      />
+                    </View>
                   </View>
                 </TouchableOpacity>
               );
@@ -452,19 +631,35 @@ export default function HomeScreen() {
         </View>
       </ScrollView>
 
+      {/* Slide-in Navigation Drawer */}
       <Modal
         visible={drawerVisible}
         transparent
-        animationType="fade"
-        onRequestClose={() => setDrawerVisible(false)}
+        animationType="none"
+        onRequestClose={() => closeDrawerWithSlide()}
       >
         <View style={styles.drawerBackdrop}>
-          <View style={styles.drawerPanel}>
+          <Animated.View
+            style={[
+              styles.drawerDimOverlay,
+              { opacity: backdropAnim },
+            ]}
+            pointerEvents="none"
+          />
+
+          <Animated.View
+            style={[
+              styles.drawerPanel,
+              {
+                width: DRAWER_WIDTH,
+                transform: [{ translateX: slideAnim }],
+              },
+            ]}
+          >
             <ScrollView
               contentContainerStyle={styles.drawerScrollContent}
               showsVerticalScrollIndicator={false}
             >
-              {/* ড্রয়ারের একদম ওপরে ব্র্যান্ড + ছোট Language Toggle + Close */}
               <View style={styles.drawerTopHeader}>
                 <Text style={styles.drawerBrandLabel}>My Budget</Text>
 
@@ -510,7 +705,7 @@ export default function HomeScreen() {
 
                   <TouchableOpacity
                     style={styles.drawerCloseBtn}
-                    onPress={() => setDrawerVisible(false)}
+                    onPress={() => closeDrawerWithSlide()}
                     accessibilityLabel="Close Drawer"
                   >
                     <Ionicons name="close" size={20} color="#334155" />
@@ -518,54 +713,29 @@ export default function HomeScreen() {
                 </View>
               </View>
 
+              {/* Drawer User Profile Card: ২য় জায়গায় প্রোফাইল ছবি */}
               <View style={styles.userProfileCard}>
-                <View style={styles.avatarCircle}>
-                  {avatarPhotoUrl && !imageError ? (
-                    <Image
-                      source={{ uri: avatarPhotoUrl }}
-                      style={styles.avatarImage}
-                      onError={() => setImageError(true)}
-                    />
-                  ) : (
-                    <Ionicons name="person" size={26} color="#FFFFFF" />
-                  )}
-                </View>
+                {renderUserAvatar(52, 18)}
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.userNameText}>{displayName}</Text>
-                  <Text style={styles.userEmailText} numberOfLines={1}>
-                    {displaySub}
+                  <Text style={styles.userNameText} numberOfLines={1}>
+                    {displayName}
                   </Text>
+                  {Boolean(displaySub) && (
+                    <Text style={styles.userEmailText} numberOfLines={1}>
+                      {displaySub}
+                    </Text>
+                  )}
+                  <View style={styles.modeTagPill}>
+                    <Text style={styles.modeTagText}>
+                      {lang === 'bn'
+                        ? 'Registered Account'
+                        : 'Registered Account'}
+                    </Text>
+                  </View>
                 </View>
               </View>
 
-              {isGuestMode && (
-                <View style={styles.drawerGuestSuggestBox}>
-                  <Text style={styles.drawerGuestSuggestTitle}>
-                    {lang === 'bn'
-                      ? 'Guest ডেটা সুরক্ষিত রাখতে রেজিস্টার করুন'
-                      : 'Register to Sync & Keep Guest Data'}
-                  </Text>
-                  <TouchableOpacity
-                    style={styles.drawerRegisterBtn}
-                    onPress={() => {
-                      setDrawerVisible(false);
-                      router.push('/register' as never);
-                    }}
-                  >
-                    <Ionicons
-                      name="person-add-outline"
-                      size={17}
-                      color="#FFFFFF"
-                    />
-                    <Text style={styles.drawerRegisterText}>
-                      {lang === 'bn'
-                        ? 'রেজিস্টার ও ডেটা ট্রান্সফার'
-                        : 'Register & Transfer Data'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              )}
-
+              {/* Navigation Section */}
               <View style={styles.navSectionBox}>
                 <Text style={styles.infoSectionTitle}>
                   {lang === 'bn' ? 'নেভিগেশন' : 'Navigation'}
@@ -580,6 +750,11 @@ export default function HomeScreen() {
                     <Text style={styles.drawerNavLabel}>
                       {lang === 'bn' ? item.titleBn : item.titleEn}
                     </Text>
+                    <Ionicons
+                      name="chevron-forward"
+                      size={15}
+                      color="#94A3B8"
+                    />
                   </TouchableOpacity>
                 ))}
                 <View style={styles.drawerDivider} />
@@ -594,6 +769,7 @@ export default function HomeScreen() {
                 </TouchableOpacity>
               </View>
 
+              {/* App Information */}
               <View style={styles.infoSectionBox}>
                 <Text style={styles.infoSectionTitle}>
                   {lang === 'bn' ? 'অ্যাপ তথ্য' : 'App Information'}
@@ -612,22 +788,25 @@ export default function HomeScreen() {
                   </Text>
                   <Text style={styles.aboutParagraph}>
                     {lang === 'bn'
-                      ? 'My Budget হলো ব্যক্তিগত আয়, মাসিক বাজেট, সঞ্চয়/পলিসি ও দোকানের ধারের হিসাব সহজে গুছিয়ে রাখার একটি স্মার্ট ফিন্যান্স অ্যাপ।'
+                      ? 'My Budget হলো ব্যক্তিগত আয়, মাসিক বাজেট, সঞ্চয়/পলিসি ও দোকানের ধারের হিসাব সহজে গুছিয়ে রাখার একটি স্মার্ট ফিন্যান্স অ্যাপ।'
                       : 'My Budget is a personal finance companion designed to track monthly income, budgets, savings plans, and shop debts cleanly.'}
                   </Text>
                 </View>
               </View>
 
+              {/* Developer Info */}
               <View style={styles.infoSectionBox}>
                 <Text style={styles.infoSectionTitle}>
                   {lang === 'bn' ? 'ডেভেলপার তথ্য' : 'Developer Info'}
                 </Text>
                 <View style={styles.devRow}>
-                  <Ionicons
-                    name="code-slash-outline"
-                    size={18}
-                    color="#2563EB"
-                  />
+                  <View style={styles.devIconBadge}>
+                    <Ionicons
+                      name="code-slash-outline"
+                      size={18}
+                      color="#2563EB"
+                    />
+                  </View>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.devName}>Firoz Mahmud</Text>
                     <Text style={styles.devSub}>
@@ -639,6 +818,7 @@ export default function HomeScreen() {
                 </View>
               </View>
 
+              {/* Logout */}
               <TouchableOpacity
                 style={styles.drawerLogoutBtn}
                 onPress={handleLogout}
@@ -651,20 +831,16 @@ export default function HomeScreen() {
                     ? lang === 'bn'
                       ? 'লগআউট হচ্ছে...'
                       : 'Logging out...'
-                    : isGuestMode
-                      ? lang === 'bn'
-                        ? 'Guest থেকে বের হন'
-                        : 'Exit Guest'
-                      : 'Logout'}
+                    : 'Logout'}
                 </Text>
               </TouchableOpacity>
             </ScrollView>
-          </View>
+          </Animated.View>
 
           <TouchableOpacity
             style={styles.drawerScrimRest}
             activeOpacity={1}
-            onPress={() => setDrawerVisible(false)}
+            onPress={() => closeDrawerWithSlide()}
           />
         </View>
       </Modal>
@@ -682,21 +858,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingVertical: 11,
     backgroundColor: '#FFFFFF',
     borderBottomWidth: 1,
     borderBottomColor: '#E2E8F0',
     gap: 10,
   },
-  menuTriggerBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 11,
-    backgroundColor: '#F8FAFC',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    alignItems: 'center',
-    justifyContent: 'center',
+  topProfileTriggerBtn: {
+    padding: 2,
+    borderRadius: 22,
+    borderWidth: 1.5,
+    borderColor: '#BFDBFE',
+    backgroundColor: '#EFF6FF',
   },
   brandTitleWrap: {
     flex: 1,
@@ -706,80 +879,140 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: '#0F172A',
   },
+  statusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 2,
+  },
+  statusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
   brandSubtitle: {
     fontSize: 11.5,
     color: '#64748B',
-    marginTop: 1,
+    fontWeight: '500',
+  },
+  topLangBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+  },
+  topLangBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#0F172A',
   },
   scrollContainer: {
     padding: 16,
     paddingBottom: 32,
     gap: 18,
   },
-  guestBannerCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    backgroundColor: '#EFF6FF',
-    borderWidth: 1,
-    borderColor: '#93C5FD',
-    borderRadius: 14,
-    padding: 14,
-  },
-  guestBannerTitle: {
-    fontSize: 13.5,
-    fontWeight: '800',
-    color: '#1E3A8A',
-  },
-  guestBannerDesc: {
-    fontSize: 11.5,
-    color: '#334155',
-    marginTop: 2,
-    lineHeight: 16,
-  },
-  guestRegisterBtn: {
-    backgroundColor: '#2563EB',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 9,
-  },
-  guestRegisterBtnText: {
-    color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '700',
-  },
   heroCard: {
     backgroundColor: '#0F172A',
-    borderRadius: 18,
+    borderRadius: 20,
     padding: 18,
-    gap: 6,
+    gap: 8,
+    borderWidth: 1,
+    borderColor: '#1E293B',
+  },
+  heroTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
   },
   heroBadge: {
-    alignSelf: 'flex-start',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    backgroundColor: '#DBEAFE',
+    backgroundColor: 'rgba(59, 130, 246, 0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(147, 197, 253, 0.28)',
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 20,
-    marginBottom: 4,
   },
   heroBadgeText: {
     fontSize: 11,
     fontWeight: '700',
-    color: '#1D4ED8',
+    color: '#93C5FD',
+  },
+  heroLangPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#1E293B',
+    borderWidth: 1,
+    borderColor: '#334155',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 20,
+  },
+  heroLangPillText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#F8FAFC',
   },
   heroHeading: {
-    fontSize: 18,
-    fontWeight: '700',
+    fontSize: 19,
+    fontWeight: '800',
     color: '#FFFFFF',
-    lineHeight: 24,
+    lineHeight: 25,
+    marginTop: 2,
   },
   heroDesc: {
     fontSize: 12.5,
     color: '#CBD5E1',
     lineHeight: 18,
+  },
+  heroStatsStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#1E293B',
+    borderRadius: 13,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    marginTop: 6,
+  },
+  heroStatItem: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 6,
+  },
+  heroStatValue: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  heroStatLabel: {
+    fontSize: 12,
+    color: '#94A3B8',
+    fontWeight: '600',
+  },
+  heroStatDivider: {
+    width: 1,
+    height: 20,
+    backgroundColor: '#334155',
+  },
+  heroStatAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  heroStatActionText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#93C5FD',
   },
   sectionContainer: {
     gap: 12,
@@ -791,7 +1024,7 @@ const styles = StyleSheet.create({
   },
   sectionTitle: {
     fontSize: 17,
-    fontWeight: '700',
+    fontWeight: '800',
     color: '#0F172A',
   },
   sectionCount: {
@@ -807,9 +1040,9 @@ const styles = StyleSheet.create({
   },
   menuCard: {
     width: '48%',
-    minHeight: 142,
+    minHeight: 152,
     backgroundColor: '#FFFFFF',
-    borderRadius: 16,
+    borderRadius: 17,
     padding: 14,
     borderWidth: 1,
     borderColor: '#E2E8F0',
@@ -833,41 +1066,59 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   menuIcon: {
-    fontSize: 24,
+    fontSize: 23,
   },
   menuTitle: {
     fontSize: 14,
     fontWeight: '700',
-    color: '#1E293B',
-    marginTop: 8,
+    color: '#0F172A',
     lineHeight: 19,
+  },
+  menuDesc: {
+    fontSize: 11,
+    color: '#64748B',
+    fontWeight: '500',
   },
   cardFooterHint: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: 10,
+    marginTop: 12,
   },
   openText: {
-    fontSize: 11.5,
+    fontSize: 12,
     fontWeight: '700',
+  },
+  cardArrowCircle: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   drawerBackdrop: {
     flex: 1,
     flexDirection: 'row',
-    backgroundColor: 'rgba(15, 23, 42, 0.48)',
+  },
+  drawerDimOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(15, 23, 42, 0.5)',
   },
   drawerPanel: {
-    width: '82%',
-    maxWidth: 340,
     backgroundColor: '#FFFFFF',
     height: '100%',
-    borderTopRightRadius: 20,
-    borderBottomRightRadius: 20,
+    borderTopRightRadius: 22,
+    borderBottomRightRadius: 22,
     elevation: 10,
+    zIndex: 2,
   },
   drawerScrimRest: {
     flex: 1,
+    zIndex: 1,
   },
   drawerScrollContent: {
     padding: 18,
@@ -878,7 +1129,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingBottom: 8,
+    paddingBottom: 10,
     borderBottomWidth: 1,
     borderBottomColor: '#F1F5F9',
     gap: 6,
@@ -919,7 +1170,7 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
   },
   drawerCloseBtn: {
-    padding: 4,
+    padding: 5,
     borderRadius: 8,
     backgroundColor: '#F8FAFC',
   },
@@ -929,27 +1180,33 @@ const styles = StyleSheet.create({
     gap: 12,
     backgroundColor: '#EFF6FF',
     padding: 14,
-    borderRadius: 14,
+    borderRadius: 15,
     borderWidth: 1,
     borderColor: '#BFDBFE',
   },
   avatarCircle: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
     backgroundColor: '#2563EB',
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
   },
-  avatarImage: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
+  avatarInitialsText: {
+    color: '#FFFFFF',
+    fontWeight: '800',
+  },
+  avatarLoaderOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(15, 23, 42, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   userNameText: {
     fontSize: 15,
-    fontWeight: '700',
+    fontWeight: '800',
     color: '#0F172A',
   },
   userEmailText: {
@@ -957,39 +1214,41 @@ const styles = StyleSheet.create({
     color: '#475569',
     marginTop: 2,
   },
-  drawerGuestSuggestBox: {
-    backgroundColor: '#EFF6FF',
-    borderRadius: 13,
-    padding: 11,
-    borderWidth: 1,
-    borderColor: '#BFDBFE',
-    gap: 8,
+  modeTagPill: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#DBEAFE',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
+    marginTop: 6,
   },
-  drawerGuestSuggestTitle: {
-    fontSize: 12,
+  modeTagText: {
+    fontSize: 10.5,
     fontWeight: '700',
-    color: '#1E3A8A',
+    color: '#1E40AF',
   },
   navSectionBox: {
     backgroundColor: '#F8FAFC',
-    borderRadius: 14,
+    borderRadius: 15,
     padding: 14,
     borderWidth: 1,
     borderColor: '#E2E8F0',
     gap: 8,
   },
   drawerNavItem: {
-    minHeight: 40,
+    minHeight: 42,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    paddingHorizontal: 8,
-    borderRadius: 9,
+    paddingHorizontal: 10,
+    borderRadius: 10,
     backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#F1F5F9',
   },
   drawerNavLabel: {
     flex: 1,
-    color: '#334155',
+    color: '#1E293B',
     fontSize: 13,
     fontWeight: '600',
   },
@@ -1003,8 +1262,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    paddingHorizontal: 8,
-    borderRadius: 9,
+    paddingHorizontal: 10,
+    borderRadius: 10,
     backgroundColor: '#EFF6FF',
   },
   drawerSettingsText: {
@@ -1012,24 +1271,9 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
   },
-  drawerRegisterBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 7,
-    backgroundColor: '#2563EB',
-    paddingVertical: 9,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-  },
-  drawerRegisterText: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-    fontSize: 12,
-  },
   infoSectionBox: {
     backgroundColor: '#F8FAFC',
-    borderRadius: 14,
+    borderRadius: 15,
     padding: 14,
     borderWidth: 1,
     borderColor: '#E2E8F0',
@@ -1061,7 +1305,7 @@ const styles = StyleSheet.create({
   },
   aboutBlock: {
     gap: 4,
-    paddingTop: 4,
+    paddingTop: 6,
     borderTopWidth: 1,
     borderTopColor: '#E2E8F0',
   },
@@ -1074,6 +1318,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+  },
+  devIconBadge: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: '#DBEAFE',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   devName: {
     fontSize: 13.5,

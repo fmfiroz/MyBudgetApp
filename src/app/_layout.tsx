@@ -30,42 +30,25 @@ export default function RootLayout() {
   const [layoutReady, setLayoutReady] = useState(false);
   const [authInitialized, setAuthInitialized] = useState(false);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
-  const [hasGuestSession, setHasGuestSession] = useState(false);
   const [onboardingChecked, setOnboardingChecked] = useState(false);
   const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState(false);
 
-  const refreshFlags = useCallback(async (isActive?: () => boolean) => {
+  const refreshOnboardingFlag = useCallback(async (isActive?: () => boolean) => {
     try {
-      const [done, rawSession] = await Promise.all([
-        AsyncStorage.getItem(ONBOARDING_COMPLETED_KEY),
-        AsyncStorage.getItem(AUTH_SESSION_KEY),
-      ]);
+      const done = await AsyncStorage.getItem(ONBOARDING_COMPLETED_KEY);
       if (isActive && !isActive()) return;
-
-      let guestActive = false;
-      if (rawSession) {
-        try {
-          const parsed = JSON.parse(rawSession) as { mode?: string };
-          guestActive = parsed?.mode === 'guest';
-        } catch {
-          guestActive = false;
-        }
-      }
-
       setHasCompletedOnboarding(done === 'true');
-      setHasGuestSession(guestActive);
       setOnboardingChecked(true);
     } catch {
       if (isActive && !isActive()) return;
       setHasCompletedOnboarding(false);
-      setHasGuestSession(false);
       setOnboardingChecked(true);
     }
   }, []);
 
   useEffect(() => {
     let active = true;
-    void refreshFlags(() => active);
+    void refreshOnboardingFlag(() => active);
 
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (!active) return;
@@ -79,10 +62,26 @@ export default function RootLayout() {
       }
 
       try {
+        await AsyncStorage.setItem(
+          AUTH_SESSION_KEY,
+          JSON.stringify({
+            mode: 'registered',
+            userId: user.uid,
+            email: user.email ?? null,
+            displayName: user.displayName ?? null,
+            updatedAt: new Date().toISOString(),
+          })
+        );
+
         const owner = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
+        if (!owner) {
+          await AsyncStorage.setItem(LOCAL_DATA_OWNER_KEY, user.uid);
+        }
+
+        const currentOwner = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
         if (
           active &&
-          owner === user.uid &&
+          currentOwner === user.uid &&
           auth.currentUser?.uid === user.uid
         ) {
           void startFirebaseSync(user.uid);
@@ -101,15 +100,15 @@ export default function RootLayout() {
       unsubscribe();
       stopFirebaseSync();
     };
-  }, [refreshFlags]);
+  }, [refreshOnboardingFlag]);
 
   useEffect(() => {
     let active = true;
-    void refreshFlags(() => active);
+    void refreshOnboardingFlag(() => active);
     return () => {
       active = false;
     };
-  }, [segments, refreshFlags]);
+  }, [segments, refreshOnboardingFlag]);
 
   useEffect(() => {
     if (!layoutReady || !authInitialized || !onboardingChecked) return;
@@ -120,7 +119,6 @@ export default function RootLayout() {
       currentRoute === 'register' ||
       currentRoute === 'forgot-password';
     const isOnboardingScreen = currentRoute === 'onboarding';
-    const hasActiveSession = Boolean(currentUser) || hasGuestSession;
 
     let targetRoute: string | null = null;
 
@@ -129,10 +127,10 @@ export default function RootLayout() {
         targetRoute = '/';
       }
     } else if (!hasCompletedOnboarding) {
-      if (!isOnboardingScreen && !isAuthScreen && !hasGuestSession) {
+      if (!isOnboardingScreen && !isAuthScreen) {
         targetRoute = '/onboarding';
       }
-    } else if (isOnboardingScreen || (currentRoute === '' && !hasActiveSession)) {
+    } else if (isOnboardingScreen || (currentRoute === '' && !isAuthScreen)) {
       targetRoute = '/login';
     }
 
@@ -154,7 +152,6 @@ export default function RootLayout() {
     authInitialized,
     onboardingChecked,
     currentUser,
-    hasGuestSession,
     hasCompletedOnboarding,
     segments,
     router,
@@ -182,7 +179,6 @@ export default function RootLayout() {
           <Stack.Screen name="settings" />
         </Stack>
 
-        {/* Force Update চেকার */}
         <ForceUpdateModal />
       </View>
     </ThemeProvider>

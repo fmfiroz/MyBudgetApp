@@ -3,14 +3,11 @@ import {
   collection,
   doc,
   getDocs,
-  getFirestore,
   onSnapshot,
   setDoc,
 } from 'firebase/firestore';
 import { AppState, AppStateStatus } from 'react-native';
-import { auth } from '../firebase';
-
-const db = getFirestore();
+import { auth, db } from '../firebase';
 
 const STATIC_SYNC_KEYS = [
   '@mybudget_app_language_v1',
@@ -41,7 +38,7 @@ const SYNC_PREFIXES = [
 
 const PENDING_PREFIX = '@mybudget_sync_pending_v1_';
 const META_TIME_PREFIX = '@mybudget_sync_ts_v1_';
-const LOCAL_DATA_OWNER_KEY = '@mybudget_local_data_owner_v1';
+const PROFILE_SNAPSHOT_PREFIX = '@mybudget_profile_snapshot_v1_';
 
 const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const syncQueues = new Map<string, Promise<void>>();
@@ -49,6 +46,41 @@ let unsubscribeSnapshot: (() => void) | null = null;
 let unsubscribeAppState: { remove: () => void } | null = null;
 let activeSyncUid: string | null = null;
 let syncSessionToken = 0;
+
+// কোটা শেষ হয়ে গেলে অ্যাপ ওপেন বা রিলোড না করা পর্যন্ত Firestore সিঙ্ক পজ রাখা হয়
+let quotaBlockedForSession = false;
+
+function isQuotaExhausted(error: unknown): boolean {
+  const err = error as { code?: string; message?: string };
+  return (
+    err?.code === 'resource-exhausted' ||
+    String(err?.message || '').toLowerCase().includes('quota exceeded')
+  );
+}
+
+function tripQuotaBreaker(): void {
+  quotaBlockedForSession = true;
+  if (unsubscribeSnapshot) {
+    try {
+      unsubscribeSnapshot();
+    } catch {
+      // ignore
+    }
+    unsubscribeSnapshot = null;
+  }
+  for (const timer of retryTimers.values()) {
+    clearTimeout(timer);
+  }
+  retryTimers.clear();
+}
+
+function canUseFirestore(): boolean {
+  return !quotaBlockedForSession;
+}
+
+function profileSnapshotKey(profileId: string): string {
+  return `${PROFILE_SNAPSHOT_PREFIX}${profileId}`;
+}
 
 function toSafeDocId(key: string): string {
   return key.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -116,6 +148,25 @@ export async function collectLocalSyncData(): Promise<Record<string, unknown>> {
   return data;
 }
 
+export async function saveProfileSnapshot(
+  profileId: string,
+  _customData?: Record<string, unknown>
+): Promise<void> {
+  await AsyncStorage.removeItem(profileSnapshotKey(profileId)).catch(() => {});
+}
+
+export async function loadProfileSnapshot(
+  profileId: string
+): Promise<Record<string, unknown> | null> {
+  const raw = await AsyncStorage.getItem(profileSnapshotKey(profileId));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
 export async function getPendingLocalChangesForUser(
   uid: string
 ): Promise<Record<string, unknown>> {
@@ -142,56 +193,72 @@ export async function getPendingLocalChangesForUser(
 export async function fetchAllFirebaseData(
   targetUid: string
 ): Promise<Record<string, unknown>> {
-  if (auth.currentUser?.uid !== targetUid) {
-    throw new Error('Cannot read cloud data for a different signed-in user.');
+  if (auth.currentUser?.uid !== targetUid || !canUseFirestore()) {
+    return {};
   }
 
-  const snap = await getDocs(
-    collection(db, 'users', targetUid, 'mybudget_backup')
-  );
-  if (auth.currentUser?.uid !== targetUid) {
-    throw new Error('Signed-in user changed while loading cloud data.');
-  }
-  const data: Record<string, unknown> = {};
-
-  for (const item of snap.docs) {
-    const payload = item.data() as { key?: string; value?: unknown };
-    if (payload.key && payload.value !== undefined && isSyncKey(payload.key)) {
-      data[payload.key] = payload.value;
+  try {
+    const snap = await getDocs(
+      collection(db, 'users', targetUid, 'mybudget_backup')
+    );
+    if (auth.currentUser?.uid !== targetUid) {
+      return {};
     }
-  }
+    const data: Record<string, unknown> = {};
 
-  return data;
+    for (const item of snap.docs) {
+      const payload = item.data() as { key?: string; value?: unknown };
+      if (payload.key && payload.value !== undefined && isSyncKey(payload.key)) {
+        data[payload.key] = payload.value;
+      }
+    }
+
+    return data;
+  } catch (error) {
+    if (isQuotaExhausted(error)) {
+      tripQuotaBreaker();
+      return {};
+    }
+    throw error;
+  }
 }
 
 export async function saveSnapshotToFirebase(
   targetUid: string,
   data: Record<string, unknown>
 ): Promise<number> {
-  if (auth.currentUser?.uid !== targetUid) {
-    throw new Error('Cannot write cloud data for a different signed-in user.');
+  if (auth.currentUser?.uid !== targetUid || !canUseFirestore()) {
+    return 0;
   }
 
   let count = 0;
   for (const [key, value] of Object.entries(data)) {
-    if (auth.currentUser?.uid !== targetUid) {
-      throw new Error('Signed-in user changed while saving cloud data.');
+    if (auth.currentUser?.uid !== targetUid || !canUseFirestore()) {
+      break;
     }
     if (!isSyncKey(key) || value === undefined || value === null) continue;
 
     const nowMs = Date.now();
     await setLocalUpdatedAt(targetUid, key, nowMs);
-    await setDoc(
-      doc(db, 'users', targetUid, 'mybudget_backup', toSafeDocId(key)),
-      {
-        key,
-        value,
-        updatedAt: new Date(nowMs).toISOString(),
-        updatedAtMs: nowMs,
-      },
-      { merge: true }
-    );
-    count++;
+    try {
+      await setDoc(
+        doc(db, 'users', targetUid, 'mybudget_backup', toSafeDocId(key)),
+        {
+          key,
+          value,
+          updatedAt: new Date(nowMs).toISOString(),
+          updatedAtMs: nowMs,
+        },
+        { merge: true }
+      );
+      count++;
+    } catch (error) {
+      if (isQuotaExhausted(error)) {
+        tripQuotaBreaker();
+        break;
+      }
+      throw error;
+    }
   }
 
   return count;
@@ -213,29 +280,21 @@ export async function saveLocalData(
   storageKey: string,
   value: unknown
 ): Promise<void> {
-  const uid = auth.currentUser?.uid;
   const serialized = typeof value === 'string' ? value : JSON.stringify(value);
   const parsed = parseStoredValue(serialized);
   const nowMs = Date.now();
 
   await AsyncStorage.setItem(storageKey, serialized);
 
-  if (!uid || !isSyncKey(storageKey) || auth.currentUser?.uid !== uid) return;
+  if (!isSyncKey(storageKey)) return;
 
-  const owner = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
-  if (owner === 'guest' || (owner && owner !== uid)) {
-    return;
-  }
-  if (!owner) {
-    await AsyncStorage.setItem(LOCAL_DATA_OWNER_KEY, uid);
-  }
-
-  if (auth.currentUser?.uid !== uid) return;
+  const uid = auth.currentUser?.uid;
+  if (!uid || auth.currentUser?.uid !== uid) return;
 
   await setLocalUpdatedAt(uid, storageKey, nowMs);
   await queuePendingChange(uid, storageKey, parsed, nowMs);
-  if (auth.currentUser?.uid !== uid) return;
 
+  if (auth.currentUser?.uid !== uid || !canUseFirestore()) return;
   void syncLocalToFirebaseSafely(uid);
 }
 
@@ -243,7 +302,7 @@ export async function pushAllLocalToFirebase(
   targetUid?: string
 ): Promise<number> {
   const uid = targetUid || auth.currentUser?.uid;
-  if (!uid || auth.currentUser?.uid !== uid) return 0;
+  if (!uid || auth.currentUser?.uid !== uid || !canUseFirestore()) return 0;
   const data = await collectLocalSyncData();
   return saveSnapshotToFirebase(uid, data);
 }
@@ -252,10 +311,10 @@ export async function restoreAllFromFirebase(
   targetUid?: string
 ): Promise<number> {
   const uid = targetUid || auth.currentUser?.uid;
-  if (!uid || auth.currentUser?.uid !== uid) return 0;
+  if (!uid || auth.currentUser?.uid !== uid || !canUseFirestore()) return 0;
 
   const cloudData = await fetchAllFirebaseData(uid);
-  if (auth.currentUser?.uid !== uid) return 0;
+  if (auth.currentUser?.uid !== uid || !canUseFirestore()) return 0;
   const pending = await getPendingLocalChangesForUser(uid);
   if (auth.currentUser?.uid !== uid) return 0;
   const entries: [string, string][] = [];
@@ -268,14 +327,14 @@ export async function restoreAllFromFirebase(
     ]);
   }
 
-  if (entries.length) await AsyncStorage.multiSet(entries);
+  if (entries.length) {
+    await AsyncStorage.multiSet(entries);
+  }
   return entries.length;
 }
 
 async function flushPendingChanges(uid: string): Promise<void> {
-  if (auth.currentUser?.uid !== uid) return;
-  const owner = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
-  if (owner !== uid) return;
+  if (auth.currentUser?.uid !== uid || !canUseFirestore()) return;
 
   const allKeys = await AsyncStorage.getAllKeys();
   const pendingKeys = allKeys.filter((key) => isPendingKeyForUid(key, uid));
@@ -284,7 +343,7 @@ async function flushPendingChanges(uid: string): Promise<void> {
     : [];
 
   for (const [queueKey, raw] of pairs) {
-    if (!raw || auth.currentUser?.uid !== uid) return;
+    if (!raw || auth.currentUser?.uid !== uid || !canUseFirestore()) return;
 
     const entry = JSON.parse(raw) as {
       key: string;
@@ -319,7 +378,7 @@ export async function syncLocalToFirebaseSafely(
   targetUid?: string
 ): Promise<void> {
   const uid = targetUid || auth.currentUser?.uid;
-  if (!uid || auth.currentUser?.uid !== uid) return;
+  if (!uid || auth.currentUser?.uid !== uid || !canUseFirestore()) return;
 
   const previousSync = syncQueues.get(uid) || Promise.resolve();
   const currentSync = previousSync
@@ -330,14 +389,17 @@ export async function syncLocalToFirebaseSafely(
   try {
     await currentSync;
   } catch (error) {
-    console.warn('Firebase sync is waiting for a network connection:', error);
-    if (auth.currentUser?.uid === uid && !retryTimers.has(uid)) {
+    if (isQuotaExhausted(error)) {
+      tripQuotaBreaker();
+      return;
+    }
+    if (auth.currentUser?.uid === uid && !retryTimers.has(uid) && canUseFirestore()) {
       retryTimers.set(
         uid,
         setTimeout(() => {
           retryTimers.delete(uid);
           void syncLocalToFirebaseSafely(uid);
-        }, 15000)
+        }, 30000)
       );
     }
   } finally {
@@ -362,9 +424,7 @@ export function stopFirebaseSync(): void {
 }
 
 export async function startFirebaseSync(uid: string): Promise<void> {
-  if (auth.currentUser?.uid !== uid) return;
-  const owner = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
-  if (owner !== uid) return;
+  if (!uid || auth.currentUser?.uid !== uid || !canUseFirestore()) return;
 
   if (activeSyncUid === uid && unsubscribeSnapshot) {
     void syncLocalToFirebaseSafely(uid);
@@ -375,35 +435,48 @@ export async function startFirebaseSync(uid: string): Promise<void> {
   const currentToken = syncSessionToken;
   activeSyncUid = uid;
 
-  // Firestore-এ কোনো ডকুমেন্ট না থাকলে লোকাল (AsyncStorage) থেকে পূরণ করা
-  const localData = await collectLocalSyncData();
-  if (
-    currentToken !== syncSessionToken ||
-    auth.currentUser?.uid !== uid ||
-    (await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY)) !== uid
-  ) {
-    return;
-  }
+  const isValidSession = () =>
+    currentToken === syncSessionToken &&
+    auth.currentUser?.uid === uid &&
+    canUseFirestore();
 
-  const localEntries = Object.entries(localData);
-  if (localEntries.length) {
-    const cloudSnap = await getDocs(
+  try {
+    const snap = await getDocs(
       collection(db, 'users', uid, 'mybudget_backup')
     );
-    if (
-      currentToken !== syncSessionToken ||
-      auth.currentUser?.uid !== uid ||
-      (await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY)) !== uid
-    ) {
-      return;
-    }
+    if (!isValidSession()) return;
 
     const existingKeys = new Set<string>();
-    for (const d of cloudSnap.docs) {
-      const p = d.data() as { key?: string };
-      if (p.key) existingKeys.add(p.key);
+    const cloudEntriesToRestore: [string, string][] = [];
+    const pending = await getPendingLocalChangesForUser(uid);
+    if (!isValidSession()) return;
+
+    for (const d of snap.docs) {
+      const p = d.data() as { key?: string; value?: unknown };
+      if (!p.key || !isSyncKey(p.key)) continue;
+      existingKeys.add(p.key);
+      if (
+        p.value !== undefined &&
+        p.value !== null &&
+        pending[p.key] === undefined
+      ) {
+        cloudEntriesToRestore.push([
+          p.key,
+          typeof p.value === 'string' ? p.value : JSON.stringify(p.value),
+        ]);
+      }
     }
-    for (const [key, value] of localEntries) {
+
+    if (cloudEntriesToRestore.length) {
+      await AsyncStorage.multiSet(cloudEntriesToRestore);
+      if (!isValidSession()) return;
+    }
+
+    const localData = await collectLocalSyncData();
+    if (!isValidSession()) return;
+
+    for (const [key, value] of Object.entries(localData)) {
+      if (!isValidSession()) return;
       if (!existingKeys.has(key) && value !== undefined && value !== null) {
         const tsMs = (await getLocalUpdatedAt(uid, key)) || Date.now();
         await setDoc(
@@ -418,26 +491,19 @@ export async function startFirebaseSync(uid: string): Promise<void> {
         );
       }
     }
+  } catch (error) {
+    if (isQuotaExhausted(error)) {
+      tripQuotaBreaker();
+      return;
+    }
   }
 
-  if (
-    currentToken !== syncSessionToken ||
-    auth.currentUser?.uid !== uid ||
-    (await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY)) !== uid
-  ) {
-    return;
-  }
+  if (!isValidSession()) return;
 
   unsubscribeSnapshot = onSnapshot(
     collection(db, 'users', uid, 'mybudget_backup'),
-    { includeMetadataChanges: true },
     async (snapshot) => {
-      if (
-        currentToken !== syncSessionToken ||
-        snapshot.metadata.fromCache ||
-        auth.currentUser?.uid !== uid ||
-        (await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY)) !== uid
-      ) {
+      if (!isValidSession() || snapshot.metadata.fromCache) {
         return;
       }
 
@@ -475,30 +541,23 @@ export async function startFirebaseSync(uid: string): Promise<void> {
         }
       }
 
-      if (
-        currentToken !== syncSessionToken ||
-        auth.currentUser?.uid !== uid ||
-        (await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY)) !== uid
-      ) {
-        return;
+      if (!isValidSession()) return;
+      if (entries.length) {
+        await AsyncStorage.multiSet(entries);
       }
-      if (entries.length) await AsyncStorage.multiSet(entries);
       void syncLocalToFirebaseSafely(uid);
     },
     (error) => {
-      console.error('Firebase account listener failed:', error);
+      if (isQuotaExhausted(error)) {
+        tripQuotaBreaker();
+      }
     }
   );
 
   const onAppStateChange = (state: AppStateStatus) => {
-    if (
-      state === 'active' &&
-      currentToken === syncSessionToken &&
-      auth.currentUser?.uid === uid
-    ) {
+    if (state === 'active' && isValidSession()) {
       void syncLocalToFirebaseSafely(uid);
     }
   };
   unsubscribeAppState = AppState.addEventListener('change', onAppStateChange);
-  if (AppState.currentState === 'active') onAppStateChange('active');
 }

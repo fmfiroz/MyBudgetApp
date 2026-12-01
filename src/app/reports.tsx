@@ -2,11 +2,13 @@ import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   DeviceEventEmitter,
+  InteractionManager,
+  Modal,
   Platform,
   ScrollView,
   StyleSheet,
@@ -37,13 +39,19 @@ interface ReportEntryItem {
   moduleKey: Exclude<ModuleCategoryKey, 'all'>;
   moduleLabelBn: string;
   moduleLabelEn: string;
-  title: string;
+  titleBn: string;
+  titleEn: string;
   amount: number | null;
-  displayValue: string;
   year: number | null;
   month: number | null;
   day: number | null;
   dateLabel: string;
+}
+
+interface DropdownOption {
+  value: string;
+  labelBn: string;
+  labelEn: string;
 }
 
 interface PrintModule {
@@ -83,6 +91,8 @@ try {
   ExpoSharing = null;
 }
 
+const PAGE_SIZE = 50;
+
 const MONTH_NAMES_BN = [
   'জানুয়ারি',
   'ফেব্রুয়ারি',
@@ -114,16 +124,17 @@ const MONTH_NAMES_EN = [
 ];
 
 function safeParseJson(raw: string | null): unknown {
-  if (!raw) return null;
+  if (!raw || typeof raw !== 'string') return null;
   try {
     return JSON.parse(raw);
   } catch {
-    return raw;
+    return null;
   }
 }
 
-function escapeHtml(text: string): string {
-  return text
+function escapeHtml(text: unknown): string {
+  const safe = String(text ?? '');
+  return safe
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -131,12 +142,18 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#039;');
 }
 
-function formatMoney(amount: number, lang: AppLanguage): string {
-  const rounded = Math.round(amount * 100) / 100;
-  const formatted = rounded.toLocaleString(lang === 'bn' ? 'bn-BD' : 'en-US', {
-    maximumFractionDigits: 2,
-  });
-  return `৳ ${formatted}`;
+function formatMoney(amount: unknown, lang: AppLanguage): string {
+  const num = typeof amount === 'number' && Number.isFinite(amount) ? amount : 0;
+  const rounded = Math.round(num * 100) / 100;
+  try {
+    const formatted = rounded.toLocaleString(
+      lang === 'bn' ? 'bn-BD' : 'en-US',
+      { maximumFractionDigits: 2 }
+    );
+    return `৳ ${formatted}`;
+  } catch {
+    return `৳ ${rounded}`;
+  }
 }
 
 function parseNumberValue(val: unknown): number | null {
@@ -176,7 +193,7 @@ function extractAmountFromObject(obj: Record<string, unknown>): number | null {
     'value',
   ];
   for (const k of keys) {
-    if (k in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, k)) {
       const parsed = parseNumberValue(obj[k]);
       if (parsed !== null) return parsed;
     }
@@ -184,46 +201,130 @@ function extractAmountFromObject(obj: Record<string, unknown>): number | null {
   return null;
 }
 
+function isReasonableYear(y: number): boolean {
+  const maxYear = new Date().getFullYear() + 1;
+  return Number.isFinite(y) && y >= 2020 && y <= maxYear;
+}
+
+function parseMonthValue(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val) && val >= 1 && val <= 12) {
+    return Math.floor(val);
+  }
+  if (typeof val === 'string') {
+    const cleaned = val.trim().toLowerCase();
+    const num = Number(cleaned);
+    if (Number.isInteger(num) && num >= 1 && num <= 12) return num;
+
+    const ymMatch = cleaned.match(/^20\d{2}[-_](0?[1-9]|1[0-2])$/);
+    if (ymMatch) return Number(ymMatch[1]);
+
+    const enMonths = [
+      'jan',
+      'feb',
+      'mar',
+      'apr',
+      'may',
+      'jun',
+      'jul',
+      'aug',
+      'sep',
+      'oct',
+      'nov',
+      'dec',
+    ];
+    const idx = enMonths.findIndex((m) => cleaned.startsWith(m));
+    if (idx >= 0) return idx + 1;
+  }
+  return null;
+}
+
 function parseDateParts(
-  input: unknown,
+  obj: Record<string, unknown>,
   fallbackKey?: string
-): { year: number | null; month: number | null; day: number | null; label: string } {
+): {
+  year: number | null;
+  month: number | null;
+  day: number | null;
+  label: string;
+} {
   const now = new Date();
   let year: number | null = null;
   let month: number | null = null;
   let day: number | null = null;
 
-  if (typeof input === 'string' && input.trim()) {
-    const str = input.trim();
-    const ymdMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
-    const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  const explicitYear = parseNumberValue(obj.year);
+  if (explicitYear !== null && isReasonableYear(explicitYear)) {
+    year = Math.floor(explicitYear);
+  }
 
-    if (ymdMatch) {
-      year = Number(ymdMatch[1]);
-      month = Number(ymdMatch[2]);
-      day = Number(ymdMatch[3]);
-    } else if (dmyMatch) {
-      day = Number(dmyMatch[1]);
-      month = Number(dmyMatch[2]);
-      year = Number(dmyMatch[3]);
-    } else {
+  const explicitMonth = parseMonthValue(obj.month);
+  if (explicitMonth !== null) {
+    month = explicitMonth;
+  }
+
+  const explicitDay = parseNumberValue(obj.day);
+  if (explicitDay !== null && explicitDay >= 1 && explicitDay <= 31) {
+    day = Math.floor(explicitDay);
+  }
+
+  const dateCandidates = [
+    obj.date,
+    obj.entryDate,
+    obj.transactionDate,
+    obj.createdAt,
+    obj.updatedAt,
+    obj.monthKey,
+    obj.period,
+  ];
+
+  for (const input of dateCandidates) {
+    if (typeof input === 'string' && input.trim()) {
+      const str = input.trim();
+      const ymdMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+      const ymMatch = str.match(/^(\d{4})[-/](\d{1,2})$/);
+      const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+
+      if (ymdMatch) {
+        const y = Number(ymdMatch[1]);
+        if (!year && isReasonableYear(y)) year = y;
+        if (!month) month = Number(ymdMatch[2]);
+        if (!day) day = Number(ymdMatch[3]);
+        break;
+      }
+      if (ymMatch) {
+        const y = Number(ymMatch[1]);
+        if (!year && isReasonableYear(y)) year = y;
+        if (!month) month = Number(ymMatch[2]);
+        break;
+      }
+      if (dmyMatch) {
+        if (!day) day = Number(dmyMatch[1]);
+        if (!month) month = Number(dmyMatch[2]);
+        const y = Number(dmyMatch[3]);
+        if (!year && isReasonableYear(y)) year = y;
+        break;
+      }
+
       const parsed = Date.parse(str);
       if (!Number.isNaN(parsed)) {
         const d = new Date(parsed);
-        year = d.getFullYear();
-        month = d.getMonth() + 1;
-        day = d.getDate();
+        const y = d.getFullYear();
+        if (!year && isReasonableYear(y)) year = y;
+        if (!month) month = d.getMonth() + 1;
+        if (!day) day = d.getDate();
+        break;
       }
     }
   }
 
-  if (!year && fallbackKey) {
+  if ((!year || !month) && fallbackKey) {
     const yrMatch = fallbackKey.match(/(20\d{2})/);
-    if (yrMatch) {
-      year = Number(yrMatch[1]);
+    if (!year && yrMatch) {
+      const y = Number(yrMatch[1]);
+      if (isReasonableYear(y)) year = y;
     }
     const moMatch = fallbackKey.match(/[-_](0?[1-9]|1[0-2])(?:[-_]|$)/);
-    if (moMatch) {
+    if (!month && moMatch) {
       month = Number(moMatch[1]);
     }
   }
@@ -231,43 +332,37 @@ function parseDateParts(
   if (month && (month < 1 || month > 12)) month = null;
   if (day && (day < 1 || day > 31)) day = null;
 
-  if (year && month && day) {
+  const resolvedYear = year ?? now.getFullYear();
+
+  if (month && day) {
     return {
-      year,
+      year: resolvedYear,
       month,
       day,
-      label: `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+      label: `${resolvedYear}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
     };
   }
-  if (year && month) {
+  if (month) {
     return {
-      year,
+      year: resolvedYear,
       month,
       day: null,
-      label: `${year}-${String(month).padStart(2, '0')}`,
+      label: `${resolvedYear}-${String(month).padStart(2, '0')}`,
     };
   }
-  if (year) {
-    return {
-      year,
-      month: null,
-      day: null,
-      label: `${year}`,
-    };
-  }
-
   return {
-    year: now.getFullYear(),
+    year: resolvedYear,
     month: null,
     day: null,
-    label: fallbackKey || '-',
+    label: `${resolvedYear}`,
   };
 }
 
-function resolveTitleFromObject(
+function resolveCleanTitle(
   obj: Record<string, unknown>,
-  fallbackTitle: string
-): string {
+  fallbackBn: string,
+  fallbackEn: string
+): { titleBn: string; titleEn: string } {
   const candidates = [
     obj.title,
     obj.name,
@@ -283,9 +378,18 @@ function resolveTitleFromObject(
     obj.label,
   ];
   for (const c of candidates) {
-    if (typeof c === 'string' && c.trim()) return c.trim();
+    if (typeof c === 'string') {
+      const trimmed = c.trim();
+      if (
+        trimmed &&
+        !/^[\w\s-]*#\d+$/i.test(trimmed) &&
+        !/^\d+$/.test(trimmed)
+      ) {
+        return { titleBn: trimmed, titleEn: trimmed };
+      }
+    }
   }
-  return fallbackTitle;
+  return { titleBn: fallbackBn, titleEn: fallbackEn };
 }
 
 function detectModuleFromKey(key: string): {
@@ -293,6 +397,7 @@ function detectModuleFromKey(key: string): {
   labelBn: string;
   labelEn: string;
 } | null {
+  if (typeof key !== 'string') return null;
   if (key.startsWith('@income_')) {
     return {
       moduleKey: 'income',
@@ -356,14 +461,21 @@ export default function ReportsScreen() {
   const [loading, setLoading] = useState<boolean>(true);
   const [exportingPdf, setExportingPdf] = useState<boolean>(false);
   const [lastPdfUri, setLastPdfUri] = useState<string | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState<number>(PAGE_SIZE);
+  const [overflowMenuVisible, setOverflowMenuVisible] = useState<boolean>(false);
+
+  const [activeDropdown, setActiveDropdown] = useState<
+    'year' | 'month' | 'day' | 'module' | null
+  >(null);
 
   const currentYear = new Date().getFullYear();
-  const [selectedYear, setSelectedYear] = useState<number | 'all'>(currentYear);
+  const [selectedYear, setSelectedYear] = useState<number | 'all'>('all');
   const [selectedMonth, setSelectedMonth] = useState<number | 'all'>('all');
   const [selectedDay, setSelectedDay] = useState<number | 'all'>('all');
   const [selectedModule, setSelectedModule] = useState<ModuleCategoryKey>('all');
 
   const [allEntries, setAllEntries] = useState<ReportEntryItem[]>([]);
+  const isLoadingRef = useRef<boolean>(false);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
@@ -385,6 +497,8 @@ export default function ReportsScreen() {
   }, []);
 
   const loadAllRecords = useCallback(async () => {
+    if (isLoadingRef.current) return;
+    isLoadingRef.current = true;
     setLoading(true);
     try {
       const savedLang = await AsyncStorage.getItem(LANGUAGE_STORAGE_KEY);
@@ -393,174 +507,230 @@ export default function ReportsScreen() {
       }
 
       const allKeys = await AsyncStorage.getAllKeys();
-      const targetKeys = allKeys.filter((k) => Boolean(detectModuleFromKey(k)));
+      const targetKeys = Array.isArray(allKeys)
+        ? allKeys.filter((k) => Boolean(detectModuleFromKey(k)))
+        : [];
       const pairs = targetKeys.length
         ? await AsyncStorage.multiGet(targetKeys)
         : [];
 
       const extracted: ReportEntryItem[] = [];
 
-      for (const [key, raw] of pairs) {
+      const pushObjectItem = (
+        key: string,
+        idSuffix: string,
+        mod: {
+          moduleKey: Exclude<ModuleCategoryKey, 'all'>;
+          labelBn: string;
+          labelEn: string;
+        },
+        rawObj: unknown,
+        extraDateHint?: string
+      ) => {
+        if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) {
+          return;
+        }
+        try {
+          const obj = rawObj as Record<string, unknown>;
+          const mergedObj =
+            extraDateHint && !obj.date && !obj.monthKey
+              ? { ...obj, monthKey: extraDateHint }
+              : obj;
+          const dateInfo = parseDateParts(mergedObj, key);
+          const amt = extractAmountFromObject(mergedObj);
+          if (amt === null) return;
+
+          const cleanTitle = resolveCleanTitle(
+            mergedObj,
+            mod.labelBn,
+            mod.labelEn
+          );
+          extracted.push({
+            id: `${key}-${idSuffix}`,
+            moduleKey: mod.moduleKey,
+            moduleLabelBn: mod.labelBn,
+            moduleLabelEn: mod.labelEn,
+            titleBn: cleanTitle.titleBn,
+            titleEn: cleanTitle.titleEn,
+            amount: amt,
+            year: dateInfo.year,
+            month: dateInfo.month,
+            day: dateInfo.day,
+            dateLabel: dateInfo.label,
+          });
+        } catch {
+          // ভাঙা বা অপ্রত্যাশিত রেকর্ড নিরাপদে এড়িয়ে যান
+        }
+      };
+
+      for (const pair of pairs) {
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const [key, raw] = pair;
         const mod = detectModuleFromKey(key);
-        if (!mod) continue;
+        if (!mod || !raw) continue;
 
         const parsed = safeParseJson(raw);
 
         if (Array.isArray(parsed)) {
           parsed.forEach((item, idx) => {
-            if (item && typeof item === 'object') {
-              const obj = item as Record<string, unknown>;
-              const rawDate =
-                obj.date || obj.createdAt || obj.updatedAt || obj.entryDate;
-              const dateInfo = parseDateParts(rawDate, key);
-              const amt = extractAmountFromObject(obj);
-              const title = resolveTitleFromObject(
-                obj,
-                `${mod.labelBn} #${idx + 1}`
-              );
-
-              extracted.push({
-                id: `${key}-${idx}`,
-                moduleKey: mod.moduleKey,
-                moduleLabelBn: mod.labelBn,
-                moduleLabelEn: mod.labelEn,
-                title,
-                amount: amt,
-                displayValue:
-                  amt !== null
-                    ? formatMoney(amt, 'bn')
-                    : lang === 'bn'
-                      ? 'রেকর্ড সংরক্ষিত'
-                      : 'Recorded',
-                year: dateInfo.year,
-                month: dateInfo.month,
-                day: dateInfo.day,
-                dateLabel: dateInfo.label,
-              });
-            } else if (item !== null && item !== undefined) {
-              const dateInfo = parseDateParts(undefined, key);
-              const amt = parseNumberValue(item);
-              extracted.push({
-                id: `${key}-${idx}`,
-                moduleKey: mod.moduleKey,
-                moduleLabelBn: mod.labelBn,
-                moduleLabelEn: mod.labelEn,
-                title: `${mod.labelBn} #${idx + 1}`,
-                amount: amt,
-                displayValue: amt !== null ? formatMoney(amt, 'bn') : String(item),
-                year: dateInfo.year,
-                month: dateInfo.month,
-                day: dateInfo.day,
-                dateLabel: dateInfo.label,
-              });
-            }
+            pushObjectItem(key, `arr-${idx}`, mod, item);
           });
         } else if (parsed && typeof parsed === 'object') {
           const entriesObj = Object.entries(parsed as Record<string, unknown>);
           entriesObj.forEach(([subKey, subVal], idx) => {
             if (Array.isArray(subVal)) {
               subVal.forEach((subItem, subIdx) => {
-                if (subItem && typeof subItem === 'object') {
-                  const obj = subItem as Record<string, unknown>;
-                  const rawDate =
-                    obj.date || obj.createdAt || obj.updatedAt || subKey;
-                  const dateInfo = parseDateParts(rawDate, `${key}_${subKey}`);
-                  const amt = extractAmountFromObject(obj);
-                  const title = resolveTitleFromObject(
-                    obj,
-                    `${subKey} #${subIdx + 1}`
-                  );
-
-                  extracted.push({
-                    id: `${key}-${subKey}-${subIdx}`,
-                    moduleKey: mod.moduleKey,
-                    moduleLabelBn: mod.labelBn,
-                    moduleLabelEn: mod.labelEn,
-                    title,
-                    amount: amt,
-                    displayValue:
-                      amt !== null
-                        ? formatMoney(amt, 'bn')
-                        : `${Object.keys(obj).length} items`,
-                    year: dateInfo.year,
-                    month: dateInfo.month,
-                    day: dateInfo.day,
-                    dateLabel: dateInfo.label,
-                  });
-                }
+                pushObjectItem(
+                  `${key}_${subKey}`,
+                  `subarr-${idx}-${subIdx}`,
+                  mod,
+                  subItem,
+                  subKey
+                );
               });
             } else if (subVal && typeof subVal === 'object') {
-              const obj = subVal as Record<string, unknown>;
-              const rawDate =
-                obj.date || obj.createdAt || obj.updatedAt || subKey;
-              const dateInfo = parseDateParts(rawDate, `${key}_${subKey}`);
-              const amt = extractAmountFromObject(obj);
-              const title = resolveTitleFromObject(obj, subKey);
-
-              extracted.push({
-                id: `${key}-${subKey}-${idx}`,
-                moduleKey: mod.moduleKey,
-                moduleLabelBn: mod.labelBn,
-                moduleLabelEn: mod.labelEn,
-                title,
-                amount: amt,
-                displayValue:
-                  amt !== null
-                    ? formatMoney(amt, 'bn')
-                    : `${Object.keys(obj).length} fields`,
-                year: dateInfo.year,
-                month: dateInfo.month,
-                day: dateInfo.day,
-                dateLabel: dateInfo.label,
-              });
-            } else {
-              const dateInfo = parseDateParts(subKey, `${key}_${subKey}`);
-              const amt = parseNumberValue(subVal);
-              extracted.push({
-                id: `${key}-${subKey}-${idx}`,
-                moduleKey: mod.moduleKey,
-                moduleLabelBn: mod.labelBn,
-                moduleLabelEn: mod.labelEn,
-                title: subKey,
-                amount: amt,
-                displayValue:
-                  amt !== null ? formatMoney(amt, 'bn') : String(subVal ?? ''),
-                year: dateInfo.year,
-                month: dateInfo.month,
-                day: dateInfo.day,
-                dateLabel: dateInfo.label,
-              });
+              pushObjectItem(
+                `${key}_${subKey}`,
+                `subobj-${idx}`,
+                mod,
+                subVal,
+                subKey
+              );
             }
           });
         }
       }
 
-      extracted.sort((a, b) => b.dateLabel.localeCompare(a.dateLabel));
+      extracted.sort((a, b) =>
+        String(b.dateLabel ?? '').localeCompare(String(a.dateLabel ?? ''))
+      );
       setAllEntries(extracted);
-    } catch (error) {
-      console.error('Error loading reports:', error);
+    } catch {
+      setAllEntries([]);
     } finally {
+      isLoadingRef.current = false;
       setLoading(false);
     }
-  }, [lang]);
-
-  useEffect(() => {
-    void loadAllRecords();
-  }, [loadAllRecords]);
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
-      void loadAllRecords();
+      let active = true;
+      const task = InteractionManager.runAfterInteractions(() => {
+        if (active) {
+          void loadAllRecords();
+        }
+      });
+      return () => {
+        active = false;
+        task.cancel();
+      };
     }, [loadAllRecords])
   );
 
-  const availableYears = useMemo(() => {
-    const years = new Set<number>([currentYear]);
+  useEffect(() => {
+    setVisibleLimit(PAGE_SIZE);
+  }, [selectedYear, selectedMonth, selectedDay, selectedModule]);
+
+  const yearOptions = useMemo<DropdownOption[]>(() => {
+    const years = new Set<number>([currentYear - 1, currentYear]);
     for (const item of allEntries) {
-      if (item.year) years.add(item.year);
+      if (item.year && isReasonableYear(item.year)) {
+        years.add(item.year);
+      }
     }
-    return Array.from(years).sort((a, b) => b - a);
+    const sorted = Array.from(years).sort((a, b) => b - a);
+    return [
+      { value: 'all', labelBn: 'সব বছর', labelEn: 'All Years' },
+      ...sorted.map((y) => ({
+        value: String(y),
+        labelBn: `${y}`,
+        labelEn: `${y}`,
+      })),
+    ];
   }, [allEntries, currentYear]);
+
+  const monthOptions = useMemo<DropdownOption[]>(() => {
+    return [
+      { value: 'all', labelBn: 'সব মাস', labelEn: 'All Months' },
+      ...MONTH_NAMES_BN.map((bn, idx) => ({
+        value: String(idx + 1),
+        labelBn: bn,
+        labelEn: MONTH_NAMES_EN[idx],
+      })),
+    ];
+  }, []);
+
+  const dayOptions = useMemo<DropdownOption[]>(() => {
+    const days = Array.from({ length: 31 }, (_, i) => i + 1);
+    return [
+      { value: 'all', labelBn: 'সব তারিখ', labelEn: 'All Dates' },
+      ...days.map((d) => ({
+        value: String(d),
+        labelBn: `${d} তারিখ`,
+        labelEn: `Day ${d}`,
+      })),
+    ];
+  }, []);
+
+  const moduleOptions = useMemo<DropdownOption[]>(() => {
+    return [
+      { value: 'all', labelBn: 'সব খাত', labelEn: 'All Categories' },
+      { value: 'income', labelBn: 'আয় ও বেতন', labelEn: 'Income & Salary' },
+      { value: 'budget', labelBn: 'বাজেট', labelEn: 'Budget' },
+      { value: 'shop-debt', labelBn: 'দোকানের ধার', labelEn: 'Shop Debt' },
+      { value: 'savings', labelBn: 'সঞ্চয় ও পলিসি', labelEn: 'Savings' },
+      { value: 'welfare', labelBn: 'কল্যাণ তহবিল', labelEn: 'Welfare Fund' },
+      { value: 'vehicle', labelBn: 'যানবাহন খরচ', labelEn: 'Vehicle Expense' },
+      {
+        value: 'social-religious',
+        labelBn: 'সামাজিক ও ধর্মীয়',
+        labelEn: 'Social & Religious',
+      },
+    ];
+  }, []);
+
+  const selectedYearLabel = useMemo(() => {
+    if (selectedYear === 'all') {
+      return lang === 'bn' ? 'সব বছর' : 'All Years';
+    }
+    return `${selectedYear}`;
+  }, [selectedYear, lang]);
+
+  const selectedMonthLabel = useMemo(() => {
+    if (selectedMonth === 'all') {
+      return lang === 'bn' ? 'সব মাস' : 'All Months';
+    }
+    return lang === 'bn'
+      ? MONTH_NAMES_BN[selectedMonth - 1] || 'সব মাস'
+      : MONTH_NAMES_EN[selectedMonth - 1] || 'All Months';
+  }, [selectedMonth, lang]);
+
+  const selectedDayLabel = useMemo(() => {
+    if (selectedDay === 'all') {
+      return lang === 'bn' ? 'সব তারিখ' : 'All Dates';
+    }
+    return lang === 'bn' ? `${selectedDay} তারিখ` : `Day ${selectedDay}`;
+  }, [selectedDay, lang]);
+
+  const selectedModuleLabel = useMemo(() => {
+    const found = moduleOptions.find((m) => m.value === selectedModule);
+    if (!found) return lang === 'bn' ? 'সব খাত' : 'All Categories';
+    return lang === 'bn' ? found.labelBn : found.labelEn;
+  }, [selectedModule, moduleOptions, lang]);
+
+  const handleSelectDropdownValue = (val: string) => {
+    if (activeDropdown === 'year') {
+      setSelectedYear(val === 'all' ? 'all' : Number(val));
+    } else if (activeDropdown === 'month') {
+      setSelectedMonth(val === 'all' ? 'all' : Number(val));
+    } else if (activeDropdown === 'day') {
+      setSelectedDay(val === 'all' ? 'all' : Number(val));
+    } else if (activeDropdown === 'module') {
+      setSelectedModule(val as ModuleCategoryKey);
+    }
+    setActiveDropdown(null);
+  };
 
   const filteredEntries = useMemo(() => {
     return allEntries.filter((item) => {
@@ -586,6 +756,10 @@ export default function ReportsScreen() {
     selectedDay,
   ]);
 
+  const displayedEntries = useMemo(() => {
+    return filteredEntries.slice(0, visibleLimit);
+  }, [filteredEntries, visibleLimit]);
+
   const periodSummary = useMemo(() => {
     let income = 0;
     let budget = 0;
@@ -593,17 +767,17 @@ export default function ReportsScreen() {
     let savings = 0;
     let welfare = 0;
     let vehicle = 0;
-    let socialCount = 0;
+    let socialAmount = 0;
 
     for (const item of filteredEntries) {
-      const amt = item.amount ?? 0;
+      const amt = typeof item.amount === 'number' && Number.isFinite(item.amount) ? item.amount : 0;
       if (item.moduleKey === 'income') income += amt;
       else if (item.moduleKey === 'budget') budget += amt;
       else if (item.moduleKey === 'shop-debt') debt += amt;
       else if (item.moduleKey === 'savings') savings += amt;
       else if (item.moduleKey === 'welfare') welfare += amt;
       else if (item.moduleKey === 'vehicle') vehicle += amt;
-      else if (item.moduleKey === 'social-religious') socialCount += 1;
+      else if (item.moduleKey === 'social-religious') socialAmount += amt;
     }
 
     return {
@@ -613,37 +787,12 @@ export default function ReportsScreen() {
       savings,
       welfare,
       vehicle,
-      socialCount,
+      socialAmount,
       totalCount: filteredEntries.length,
     };
   }, [filteredEntries]);
 
-  const activePeriodLabel = useMemo(() => {
-    const yPart =
-      selectedYear === 'all'
-        ? lang === 'bn'
-          ? 'সব বছর'
-          : 'All Years'
-        : `${selectedYear}`;
-    const mPart =
-      selectedMonth === 'all'
-        ? lang === 'bn'
-          ? 'সব মাস'
-          : 'All Months'
-        : lang === 'bn'
-          ? MONTH_NAMES_BN[selectedMonth - 1]
-          : MONTH_NAMES_EN[selectedMonth - 1];
-    const dPart =
-      selectedDay === 'all'
-        ? lang === 'bn'
-          ? 'সব দিন'
-          : 'All Days'
-        : lang === 'bn'
-          ? `${selectedDay} তারিখ`
-          : `Day ${selectedDay}`;
-
-    return `${yPart} • ${mPart} • ${dPart}`;
-  }, [selectedYear, selectedMonth, selectedDay, lang]);
+  const activePeriodLabel = `${selectedYearLabel} • ${selectedMonthLabel} • ${selectedDayLabel} • ${selectedModuleLabel}`;
 
   const buildPdfHtml = (): string => {
     const generatedAt = new Date().toLocaleString(
@@ -651,22 +800,22 @@ export default function ReportsScreen() {
     );
     const userLabel =
       authUser?.displayName || authUser?.email || 'Registered Account';
+    const pdfRows = filteredEntries.slice(0, 300);
 
     const rowsHtml =
-      filteredEntries.length > 0
-        ? filteredEntries
+      pdfRows.length > 0
+        ? pdfRows
             .map((row) => {
               const modName =
                 lang === 'bn' ? row.moduleLabelBn : row.moduleLabelEn;
+              const titleText = lang === 'bn' ? row.titleBn : row.titleEn;
               const amtText =
-                row.amount !== null
-                  ? formatMoney(row.amount, lang)
-                  : row.displayValue;
+                row.amount !== null ? formatMoney(row.amount, lang) : '-';
               return `
                 <tr>
                   <td>${escapeHtml(row.dateLabel)}</td>
                   <td>${escapeHtml(modName)}</td>
-                  <td>${escapeHtml(row.title)}</td>
+                  <td>${escapeHtml(titleText)}</td>
                   <td class="amt">${escapeHtml(amtText)}</td>
                 </tr>
               `;
@@ -728,7 +877,7 @@ export default function ReportsScreen() {
               ? 'My Budget — বিস্তারিত হিসাব বিবরণী'
               : 'My Budget — Detailed Financial Statement'
           }</h1>
-          <p>${lang === 'bn' ? 'নির্ধারিত সময়কাল' : 'Reporting Period'}: ${escapeHtml(
+          <p>${lang === 'bn' ? 'নির্ধারিত সময়কাল ও খাত' : 'Filter'}: ${escapeHtml(
       activePeriodLabel
     )}</p>
           <p>${lang === 'bn' ? 'অ্যাকাউন্ট' : 'Account'}: ${escapeHtml(
@@ -794,6 +943,7 @@ export default function ReportsScreen() {
   };
 
   const handleDownloadPdf = async () => {
+    setOverflowMenuVisible(false);
     if (exportingPdf) return;
     setExportingPdf(true);
     try {
@@ -830,7 +980,7 @@ export default function ReportsScreen() {
       notifyUser(
         lang === 'bn' ? 'PDF তৈরি হয়েছে' : 'PDF Ready',
         lang === 'bn'
-          ? `PDF ফাইল তৈরি হয়েছে:\n${res.uri}\nএখন প্রিন্ট বা সেন্ড করতে পারেন।`
+          ? `PDF ফাইল তৈরি হয়েছে:\n${res.uri}\n3-dot মেনু থেকে প্রিন্ট বা সেন্ড করতে পারেন।`
           : `PDF generated at:\n${res.uri}`
       );
     } catch (e: unknown) {
@@ -845,6 +995,7 @@ export default function ReportsScreen() {
   };
 
   const handlePrintPdf = async () => {
+    setOverflowMenuVisible(false);
     if (exportingPdf) return;
     setExportingPdf(true);
     try {
@@ -882,6 +1033,7 @@ export default function ReportsScreen() {
   };
 
   const handleSendPdf = async () => {
+    setOverflowMenuVisible(false);
     if (exportingPdf) return;
     if (Platform.OS === 'web') {
       await handleDownloadPdf();
@@ -922,25 +1074,51 @@ export default function ReportsScreen() {
     }
   };
 
-  const daysList = useMemo(
-    () => Array.from({ length: 31 }, (_, idx) => idx + 1),
-    []
-  );
-
-  const moduleChips: { key: ModuleCategoryKey; bn: string; en: string }[] = [
-    { key: 'all', bn: 'সব খাত', en: 'All' },
-    { key: 'income', bn: 'আয়', en: 'Income' },
-    { key: 'budget', bn: 'বাজেট', en: 'Budget' },
-    { key: 'shop-debt', bn: 'দোকানের ধার', en: 'Shop Debt' },
-    { key: 'savings', bn: 'সঞ্চয়', en: 'Savings' },
-    { key: 'welfare', bn: 'কল্যাণ তহবিল', en: 'Welfare' },
-    { key: 'vehicle', bn: 'যানবাহন', en: 'Vehicle' },
-    { key: 'social-religious', bn: 'সামাজিক/ধর্মীয়', en: 'Social/Religious' },
-  ];
+  const activeDropdownConfig = useMemo(() => {
+    if (activeDropdown === 'year') {
+      return {
+        title: lang === 'bn' ? 'বছর নির্বাচন করুন' : 'Select Year',
+        options: yearOptions,
+        selectedValue: String(selectedYear),
+      };
+    }
+    if (activeDropdown === 'month') {
+      return {
+        title: lang === 'bn' ? 'মাস নির্বাচন করুন' : 'Select Month',
+        options: monthOptions,
+        selectedValue: String(selectedMonth),
+      };
+    }
+    if (activeDropdown === 'day') {
+      return {
+        title: lang === 'bn' ? 'তারিখ নির্বাচন করুন' : 'Select Date',
+        options: dayOptions,
+        selectedValue: String(selectedDay),
+      };
+    }
+    if (activeDropdown === 'module') {
+      return {
+        title: lang === 'bn' ? 'খাত নির্বাচন করুন' : 'Select Category',
+        options: moduleOptions,
+        selectedValue: selectedModule,
+      };
+    }
+    return null;
+  }, [
+    activeDropdown,
+    lang,
+    yearOptions,
+    monthOptions,
+    dayOptions,
+    moduleOptions,
+    selectedYear,
+    selectedMonth,
+    selectedDay,
+    selectedModule,
+  ]);
 
   return (
     <SafeAreaView style={styles.container}>
-      {/* Header */}
       <View style={styles.topBar}>
         <TouchableOpacity
           style={styles.iconBtn}
@@ -952,9 +1130,7 @@ export default function ReportsScreen() {
 
         <View style={{ flex: 1 }}>
           <Text style={styles.topTitle}>
-            {lang === 'bn'
-              ? 'বিস্তারিত হিসাব বিবরণী'
-              : 'Detailed Financial Statement'}
+            {lang === 'bn' ? 'হিসাব রিপোর্ট' : 'Financial Reports'}
           </Text>
           <Text style={styles.topSub} numberOfLines={1}>
             {activePeriodLabel}
@@ -963,24 +1139,27 @@ export default function ReportsScreen() {
 
         <TouchableOpacity
           style={styles.iconBtn}
-          onPress={() => void loadAllRecords()}
+          onPress={() => setOverflowMenuVisible(true)}
+          accessibilityLabel="More Options"
           activeOpacity={0.75}
         >
-          <Ionicons name="refresh" size={20} color="#2563EB" />
+          {exportingPdf ? (
+            <ActivityIndicator size="small" color="#0F172A" />
+          ) : (
+            <Ionicons name="ellipsis-vertical" size={20} color="#0F172A" />
+          )}
         </TouchableOpacity>
       </View>
 
       <ScrollView
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
       >
-        {/* Year / Month / Day Selector Card */}
         <View style={styles.filterCard}>
           <View style={styles.filterHeaderRow}>
             <Text style={styles.filterHeading}>
-              {lang === 'bn'
-                ? 'সময়কাল ও খাত নির্বাচন (Year / Month / Day)'
-                : 'Period & Category Filter (Year / Month / Day)'}
+              {lang === 'bn' ? 'সময়কাল ও খাত' : 'Period & Category'}
             </Text>
             <TouchableOpacity
               onPress={() => {
@@ -991,210 +1170,78 @@ export default function ReportsScreen() {
               }}
             >
               <Text style={styles.resetLink}>
-                {lang === 'bn' ? 'রিসেট' : 'Reset'}
+                {lang === 'bn' ? 'সব দেখুন' : 'Reset'}
               </Text>
             </TouchableOpacity>
           </View>
 
-          {/* Year Selector */}
-          <Text style={styles.selectorLabel}>
-            {lang === 'bn' ? 'বছর (Year)' : 'Year'}
-          </Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.pillRow}
-          >
-            <TouchableOpacity
-              style={[
-                styles.pillBtn,
-                selectedYear === 'all' && styles.pillBtnActive,
-              ]}
-              onPress={() => setSelectedYear('all')}
-            >
-              <Text
-                style={[
-                  styles.pillText,
-                  selectedYear === 'all' && styles.pillTextActive,
-                ]}
-              >
-                {lang === 'bn' ? 'সব বছর' : 'All'}
+          <View style={styles.dropdownGrid}>
+            <View style={styles.dropdownHalf}>
+              <Text style={styles.ddLabel}>
+                {lang === 'bn' ? 'বছর (Year)' : 'Year'}
               </Text>
-            </TouchableOpacity>
-            {availableYears.map((yr) => {
-              const active = selectedYear === yr;
-              return (
-                <TouchableOpacity
-                  key={yr}
-                  style={[styles.pillBtn, active && styles.pillBtnActive]}
-                  onPress={() => setSelectedYear(yr)}
-                >
-                  <Text
-                    style={[styles.pillText, active && styles.pillTextActive]}
-                  >
-                    {yr}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
-
-          {/* Month Selector */}
-          <Text style={styles.selectorLabel}>
-            {lang === 'bn' ? 'মাস (Month)' : 'Month'}
-          </Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.pillRow}
-          >
-            <TouchableOpacity
-              style={[
-                styles.pillBtn,
-                selectedMonth === 'all' && styles.pillBtnActive,
-              ]}
-              onPress={() => setSelectedMonth('all')}
-            >
-              <Text
-                style={[
-                  styles.pillText,
-                  selectedMonth === 'all' && styles.pillTextActive,
-                ]}
+              <TouchableOpacity
+                style={styles.dropdownTrigger}
+                onPress={() => setActiveDropdown('year')}
+                activeOpacity={0.75}
               >
-                {lang === 'bn' ? 'সব মাস' : 'All'}
-              </Text>
-            </TouchableOpacity>
-            {MONTH_NAMES_BN.map((mBn, idx) => {
-              const mNum = idx + 1;
-              const active = selectedMonth === mNum;
-              return (
-                <TouchableOpacity
-                  key={mNum}
-                  style={[styles.pillBtn, active && styles.pillBtnActive]}
-                  onPress={() => setSelectedMonth(mNum)}
-                >
-                  <Text
-                    style={[styles.pillText, active && styles.pillTextActive]}
-                  >
-                    {lang === 'bn' ? mBn : MONTH_NAMES_EN[idx].slice(0, 3)}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
+                <Text style={styles.dropdownTriggerText} numberOfLines={1}>
+                  {selectedYearLabel}
+                </Text>
+                <Ionicons name="chevron-down" size={16} color="#475569" />
+              </TouchableOpacity>
+            </View>
 
-          {/* Day Selector */}
-          <Text style={styles.selectorLabel}>
-            {lang === 'bn' ? 'দিন / তারিখ (Day)' : 'Day'}
-          </Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.pillRow}
-          >
-            <TouchableOpacity
-              style={[
-                styles.pillBtn,
-                selectedDay === 'all' && styles.pillBtnActive,
-              ]}
-              onPress={() => setSelectedDay('all')}
-            >
-              <Text
-                style={[
-                  styles.pillText,
-                  selectedDay === 'all' && styles.pillTextActive,
-                ]}
+            <View style={styles.dropdownHalf}>
+              <Text style={styles.ddLabel}>
+                {lang === 'bn' ? 'মাস (Month)' : 'Month'}
+              </Text>
+              <TouchableOpacity
+                style={styles.dropdownTrigger}
+                onPress={() => setActiveDropdown('month')}
+                activeOpacity={0.75}
               >
-                {lang === 'bn' ? 'সব দিন' : 'All'}
-              </Text>
-            </TouchableOpacity>
-            {daysList.map((d) => {
-              const active = selectedDay === d;
-              return (
-                <TouchableOpacity
-                  key={d}
-                  style={[styles.dayPill, active && styles.pillBtnActive]}
-                  onPress={() => setSelectedDay(d)}
-                >
-                  <Text
-                    style={[styles.pillText, active && styles.pillTextActive]}
-                  >
-                    {d}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
+                <Text style={styles.dropdownTriggerText} numberOfLines={1}>
+                  {selectedMonthLabel}
+                </Text>
+                <Ionicons name="chevron-down" size={16} color="#475569" />
+              </TouchableOpacity>
+            </View>
 
-          {/* Module Selector */}
-          <Text style={styles.selectorLabel}>
-            {lang === 'bn' ? 'হিসাবের খাত' : 'Category'}
-          </Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.pillRow}
-          >
-            {moduleChips.map((chip) => {
-              const active = selectedModule === chip.key;
-              return (
-                <TouchableOpacity
-                  key={chip.key}
-                  style={[styles.pillBtn, active && styles.pillBtnActive]}
-                  onPress={() => setSelectedModule(chip.key)}
-                >
-                  <Text
-                    style={[styles.pillText, active && styles.pillTextActive]}
-                  >
-                    {lang === 'bn' ? chip.bn : chip.en}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
+            <View style={styles.dropdownHalf}>
+              <Text style={styles.ddLabel}>
+                {lang === 'bn' ? 'তারিখ (Date)' : 'Date'}
+              </Text>
+              <TouchableOpacity
+                style={styles.dropdownTrigger}
+                onPress={() => setActiveDropdown('day')}
+                activeOpacity={0.75}
+              >
+                <Text style={styles.dropdownTriggerText} numberOfLines={1}>
+                  {selectedDayLabel}
+                </Text>
+                <Ionicons name="chevron-down" size={16} color="#475569" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.dropdownHalf}>
+              <Text style={styles.ddLabel}>
+                {lang === 'bn' ? 'খাত (Category)' : 'Category'}
+              </Text>
+              <TouchableOpacity
+                style={styles.dropdownTrigger}
+                onPress={() => setActiveDropdown('module')}
+                activeOpacity={0.75}
+              >
+                <Text style={styles.dropdownTriggerText} numberOfLines={1}>
+                  {selectedModuleLabel}
+                </Text>
+                <Ionicons name="chevron-down" size={16} color="#475569" />
+              </TouchableOpacity>
+            </View>
+          </View>
         </View>
 
-        {/* PDF Download, Print & Send Bar */}
-        <View style={styles.pdfBar}>
-          <TouchableOpacity
-            style={[styles.pdfMainBtn, exportingPdf && styles.disabled]}
-            onPress={() => void handleDownloadPdf()}
-            disabled={exportingPdf}
-          >
-            {exportingPdf ? (
-              <ActivityIndicator size="small" color="#FFFFFF" />
-            ) : (
-              <Ionicons name="download-outline" size={17} color="#FFFFFF" />
-            )}
-            <Text style={styles.pdfMainBtnText}>
-              {lang === 'bn' ? 'PDF ডাউনলোড' : 'Download PDF'}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.pdfSubBtn, exportingPdf && styles.disabled]}
-            onPress={() => void handlePrintPdf()}
-            disabled={exportingPdf}
-          >
-            <Ionicons name="print-outline" size={17} color="#0F172A" />
-            <Text style={styles.pdfSubBtnText}>
-              {lang === 'bn' ? 'প্রিন্ট' : 'Print'}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.pdfSendBtn, exportingPdf && styles.disabled]}
-            onPress={() => void handleSendPdf()}
-            disabled={exportingPdf}
-          >
-            <Ionicons name="send-outline" size={17} color="#1D4ED8" />
-            <Text style={styles.pdfSendBtnText}>
-              {lang === 'bn' ? 'সেন্ড' : 'Send'}
-            </Text>
-          </TouchableOpacity>
-        </View>
-
-        {/* Period Totals Summary */}
         <View style={styles.summaryGrid}>
           <View style={styles.summaryCard}>
             <Text style={styles.sumLabel}>
@@ -1246,16 +1293,13 @@ export default function ReportsScreen() {
           </View>
         </View>
 
-        {/* Detailed Entries List */}
         <View style={styles.listCard}>
           <View style={styles.listHeader}>
             <Text style={styles.listTitle}>
-              {lang === 'bn'
-                ? 'লেনদেনের বিস্তারিত বিবরণ'
-                : 'Transaction & Record Details'}
+              {lang === 'bn' ? 'হিসাবের তালিকা' : 'Records'}
             </Text>
             <Text style={styles.listCount}>
-              {filteredEntries.length} {lang === 'bn' ? 'টি হিসাব' : 'records'}
+              {displayedEntries.length}/{filteredEntries.length}
             </Text>
           </View>
 
@@ -1267,36 +1311,166 @@ export default function ReportsScreen() {
             <View style={styles.centerBox}>
               <Text style={styles.emptyText}>
                 {lang === 'bn'
-                  ? 'নির্বাচিত সময়কালের জন্য কোনো হিসাব পাওয়া যায়নি।'
-                  : 'No records found for this selection.'}
+                  ? 'এই সময়কালে কোনো হিসাব পাওয়া যায়নি।'
+                  : 'No records found for this period.'}
               </Text>
             </View>
           ) : (
-            filteredEntries.map((row) => {
-              const modLabel =
-                lang === 'bn' ? row.moduleLabelBn : row.moduleLabelEn;
-              const amountText =
-                row.amount !== null
-                  ? formatMoney(row.amount, lang)
-                  : row.displayValue;
+            <>
+              {displayedEntries.map((row) => {
+                const modLabel =
+                  lang === 'bn' ? row.moduleLabelBn : row.moduleLabelEn;
+                const titleText = lang === 'bn' ? row.titleBn : row.titleEn;
+                const amountText =
+                  row.amount !== null ? formatMoney(row.amount, lang) : '-';
 
-              return (
-                <View key={row.id} style={styles.entryRow}>
-                  <View style={{ flex: 1, paddingRight: 8 }}>
-                    <Text style={styles.entryTitle} numberOfLines={2}>
-                      {row.title}
-                    </Text>
-                    <Text style={styles.entryMeta}>
-                      {modLabel} • {row.dateLabel}
-                    </Text>
+                return (
+                  <View key={row.id} style={styles.entryRow}>
+                    <View style={{ flex: 1, paddingRight: 8 }}>
+                      <Text style={styles.entryTitle} numberOfLines={2}>
+                        {titleText}
+                      </Text>
+                      <Text style={styles.entryMeta}>
+                        {modLabel} • {row.dateLabel}
+                      </Text>
+                    </View>
+                    <Text style={styles.entryAmount}>{amountText}</Text>
                   </View>
-                  <Text style={styles.entryAmount}>{amountText}</Text>
-                </View>
-              );
-            })
+                );
+              })}
+
+              {filteredEntries.length > visibleLimit && (
+                <TouchableOpacity
+                  style={styles.loadMoreBtn}
+                  onPress={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
+                  activeOpacity={0.75}
+                >
+                  <Text style={styles.loadMoreText}>
+                    {lang === 'bn'
+                      ? `আরও দেখুন (${filteredEntries.length - visibleLimit}টি বাকি)`
+                      : `Load More (${filteredEntries.length - visibleLimit} left)`}
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </>
           )}
         </View>
       </ScrollView>
+
+      <Modal
+        visible={Boolean(activeDropdownConfig)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setActiveDropdown(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <TouchableOpacity
+            style={styles.modalDismissArea}
+            activeOpacity={1}
+            onPress={() => setActiveDropdown(null)}
+          />
+          <View style={styles.dropdownModalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>
+                {activeDropdownConfig?.title}
+              </Text>
+              <TouchableOpacity onPress={() => setActiveDropdown(null)}>
+                <Ionicons name="close" size={22} color="#334155" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView
+              style={styles.dropdownScrollList}
+              showsVerticalScrollIndicator={false}
+            >
+              {activeDropdownConfig?.options.map((opt) => {
+                const isSelected =
+                  opt.value === activeDropdownConfig.selectedValue;
+                const label = lang === 'bn' ? opt.labelBn : opt.labelEn;
+                return (
+                  <TouchableOpacity
+                    key={opt.value}
+                    style={[
+                      styles.optionItem,
+                      isSelected && styles.optionItemActive,
+                    ]}
+                    onPress={() => handleSelectDropdownValue(opt.value)}
+                  >
+                    <Text
+                      style={[
+                        styles.optionText,
+                        isSelected && styles.optionTextActive,
+                      ]}
+                    >
+                      {label}
+                    </Text>
+                    {isSelected && (
+                      <Ionicons
+                        name="checkmark"
+                        size={18}
+                        color="#2563EB"
+                      />
+                    )}
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={overflowMenuVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setOverflowMenuVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <TouchableOpacity
+            style={styles.modalDismissArea}
+            activeOpacity={1}
+            onPress={() => setOverflowMenuVisible(false)}
+          />
+          <View style={styles.threeDotCard}>
+            <Text style={styles.threeDotHeading}>
+              {lang === 'bn' ? 'রিপোর্ট অপশন' : 'Report Actions'}
+            </Text>
+
+            <TouchableOpacity
+              style={styles.menuActionRow}
+              onPress={() => void handleDownloadPdf()}
+              disabled={exportingPdf}
+            >
+              <Ionicons name="download-outline" size={20} color="#0F172A" />
+              <Text style={styles.menuActionText}>
+                {lang === 'bn' ? 'PDF ডাউনলোড' : 'Download PDF'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.menuActionRow}
+              onPress={() => void handlePrintPdf()}
+              disabled={exportingPdf}
+            >
+              <Ionicons name="print-outline" size={20} color="#0F172A" />
+              <Text style={styles.menuActionText}>
+                {lang === 'bn' ? 'প্রিন্ট করুন' : 'Print'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.menuActionRow}
+              onPress={() => void handleSendPdf()}
+              disabled={exportingPdf}
+            >
+              <Ionicons name="send-outline" size={20} color="#1D4ED8" />
+              <Text style={[styles.menuActionText, { color: '#1D4ED8' }]}>
+                {lang === 'bn' ? 'সেন্ড (শেয়ার PDF)' : 'Send PDF'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -1333,84 +1507,48 @@ const styles = StyleSheet.create({
     padding: 14,
     borderWidth: 1,
     borderColor: '#E2E8F0',
-    gap: 8,
+    gap: 10,
   },
   filterHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  filterHeading: { fontSize: 13.5, fontWeight: '800', color: '#0F172A' },
+  filterHeading: { fontSize: 14, fontWeight: '800', color: '#0F172A' },
   resetLink: { fontSize: 12, fontWeight: '700', color: '#2563EB' },
-  selectorLabel: {
+  dropdownGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  dropdownHalf: {
+    width: '48.4%',
+    gap: 4,
+  },
+  ddLabel: {
     fontSize: 11.5,
     fontWeight: '700',
     color: '#475569',
-    marginTop: 4,
   },
-  pillRow: { gap: 6, paddingVertical: 2 },
-  pillBtn: {
-    paddingHorizontal: 11,
-    paddingVertical: 6,
-    borderRadius: 18,
-    backgroundColor: '#F1F5F9',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  dayPill: {
-    minWidth: 34,
-    height: 32,
-    borderRadius: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 8,
-    backgroundColor: '#F1F5F9',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  pillBtnActive: { backgroundColor: '#2563EB', borderColor: '#2563EB' },
-  pillText: { fontSize: 12, fontWeight: '700', color: '#334155' },
-  pillTextActive: { color: '#FFFFFF' },
-  pdfBar: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  pdfMainBtn: {
-    flex: 1.4,
+  dropdownTrigger: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    backgroundColor: '#0F172A',
-    paddingVertical: 11,
-    borderRadius: 12,
-  },
-  pdfMainBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 12.5 },
-  pdfSubBtn: {
-    flex: 0.85,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    backgroundColor: '#FFFFFF',
+    justifyContent: 'space-between',
+    backgroundColor: '#F8FAFC',
     borderWidth: 1,
     borderColor: '#CBD5E1',
-    paddingVertical: 11,
-    borderRadius: 12,
+    borderRadius: 11,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    gap: 6,
   },
-  pdfSubBtnText: { color: '#0F172A', fontWeight: '700', fontSize: 12.5 },
-  pdfSendBtn: {
-    flex: 0.9,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 5,
-    backgroundColor: '#DBEAFE',
-    paddingVertical: 11,
-    borderRadius: 12,
+  dropdownTriggerText: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0F172A',
   },
-  pdfSendBtnText: { color: '#1E3A8A', fontWeight: '700', fontSize: 12.5 },
-  disabled: { opacity: 0.6 },
   summaryGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -1442,7 +1580,7 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   listTitle: { fontSize: 14.5, fontWeight: '800', color: '#0F172A' },
-  listCount: { fontSize: 12, fontWeight: '600', color: '#64748B' },
+  listCount: { fontSize: 12, fontWeight: '700', color: '#64748B' },
   centerBox: { paddingVertical: 24, alignItems: 'center' },
   emptyText: { fontSize: 13, color: '#64748B', fontWeight: '600' },
   entryRow: {
@@ -1458,4 +1596,102 @@ const styles = StyleSheet.create({
   entryTitle: { fontSize: 13, fontWeight: '700', color: '#0F172A' },
   entryMeta: { fontSize: 11, color: '#64748B', marginTop: 2 },
   entryAmount: { fontSize: 13, fontWeight: '800', color: '#0F172A' },
+  loadMoreBtn: {
+    marginTop: 6,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    alignItems: 'center',
+  },
+  loadMoreText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#1D4ED8',
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.45)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  modalDismissArea: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  },
+  dropdownModalCard: {
+    width: '100%',
+    maxHeight: '70%',
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 14,
+    zIndex: 2,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingBottom: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E2E8F0',
+  },
+  modalTitle: { fontSize: 15, fontWeight: '800', color: '#0F172A' },
+  dropdownScrollList: { marginTop: 8 },
+  optionItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 11,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    marginBottom: 4,
+  },
+  optionItemActive: {
+    backgroundColor: '#EFF6FF',
+  },
+  optionText: {
+    fontSize: 13.5,
+    fontWeight: '600',
+    color: '#1E293B',
+  },
+  optionTextActive: {
+    fontWeight: '800',
+    color: '#2563EB',
+  },
+  threeDotCard: {
+    width: '100%',
+    maxWidth: 320,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 14,
+    gap: 6,
+    zIndex: 2,
+  },
+  threeDotHeading: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#0F172A',
+    paddingHorizontal: 8,
+    paddingBottom: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9',
+  },
+  menuActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 11,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+  },
+  menuActionText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: '#0F172A',
+  },
 });

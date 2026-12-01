@@ -146,16 +146,21 @@ export const DEFAULT_ENABLED_MODULE_IDS: string[] = ALL_DASHBOARD_MODULES.filter
   (m) => m.defaultEnabled
 ).map((m) => m.id);
 
+function ensureHttps(url: string): string {
+  return url.replace(/^http:\/\//i, 'https://');
+}
+
 function normalizePhotoUrl(rawUrl?: string | null): string | null {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
-  const trimmed = rawUrl.trim();
+  const trimmed = ensureHttps(rawUrl.trim());
   if (!trimmed) return null;
+
   if (trimmed.includes('googleusercontent.com')) {
-    if (/=s\d+-c/.test(trimmed)) {
-      return trimmed.replace(/=s\d+-c/, '=s200-c');
+    if (/=s\d+(-c)?/i.test(trimmed)) {
+      return trimmed.replace(/=s\d+(-c)?/i, '=s240-c');
     }
     if (!trimmed.includes('=')) {
-      return `${trimmed}=s200-c`;
+      return `${trimmed}=s240-c`;
     }
   }
   return trimmed;
@@ -179,12 +184,15 @@ export default function HomeScreen() {
     DEFAULT_ENABLED_MODULE_IDS
   );
   const [authUser, setAuthUser] = useState<User | null>(auth.currentUser);
-  const [cachedPhotoUrl, setCachedPhotoUrl] = useState<string | null>(null);
+  const [primaryPhotoUrl, setPrimaryPhotoUrl] = useState<string | null>(null);
+  const [fallbackPhotoUrl, setFallbackPhotoUrl] = useState<string | null>(null);
+  const [useFallbackUrl, setUseFallbackUrl] = useState<boolean>(false);
   const [drawerVisible, setDrawerVisible] = useState<boolean>(false);
   const [loggingOut, setLoggingOut] = useState<boolean>(false);
   const [switchingLang, setSwitchingLang] = useState<boolean>(false);
   const [imageError, setImageError] = useState<boolean>(false);
   const [imageLoading, setImageLoading] = useState<boolean>(false);
+  const navigatingRef = useRef<boolean>(false);
 
   const slideAnim = useRef(new Animated.Value(-DRAWER_WIDTH)).current;
   const backdropAnim = useRef(new Animated.Value(0)).current;
@@ -221,52 +229,107 @@ export default function HomeScreen() {
           duration: 180,
           useNativeDriver: true,
         }),
-      ]).start(({ finished }) => {
-        if (finished || true) {
-          setDrawerVisible(false);
-          if (afterClose) {
-            afterClose();
-          }
+      ]).start(() => {
+        setDrawerVisible(false);
+        if (afterClose) {
+          afterClose();
         }
       });
     },
     [slideAnim, backdropAnim]
   );
 
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      setAuthUser(user);
-      const providerPhoto = user?.providerData?.find(
-        (p) => p?.photoURL
-      )?.photoURL;
-      const resolved = normalizePhotoUrl(
-        user?.photoURL || providerPhoto || null
-      );
+  const syncUserProfilePhoto = useCallback(
+    async (user: User | null, isActive?: () => boolean) => {
+      let rawFound: string | null = null;
 
-      if (resolved) {
-        setCachedPhotoUrl(resolved);
+      // ১. Firebase Auth User ও providerData থেকে ছবি খোঁজা
+      if (user) {
+        const providerPhoto = user.providerData?.find((p) => p?.photoURL)?.photoURL;
+        rawFound = user.photoURL || providerPhoto || null;
+
+        if (!rawFound) {
+          try {
+            await user.reload();
+            const refreshed = auth.currentUser;
+            if (refreshed && (!isActive || isActive())) {
+              setAuthUser(refreshed);
+              const refreshedProviderPhoto = refreshed.providerData?.find(
+                (p) => p?.photoURL
+              )?.photoURL;
+              rawFound = refreshed.photoURL || refreshedProviderPhoto || null;
+            }
+          } catch {
+            // অফলাইন বা রিলোড ব্যর্থ হলে ইগনোর করা হবে
+          }
+        }
+      }
+
+      // ২. Native GoogleSignin সেশন থেকে ছবি খোঁজা (যদি Firebase-এ না পাওয়া যায়)
+      if (!rawFound && Platform.OS !== 'web') {
+        try {
+          const googleUser = GoogleSignin.getCurrentUser();
+          if (googleUser?.user?.photo) {
+            rawFound = googleUser.user.photo;
+          }
+        } catch {
+          // GoogleSignin সেশন না থাকলে ইগনোর করা হবে
+        }
+      }
+
+      // ৩. AsyncStorage সেশন থেকে সংরক্ষিত ছবি পড়া
+      if (!rawFound) {
+        try {
+          const rawSession = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
+          const parsed = rawSession ? JSON.parse(rawSession) : null;
+          rawFound = parsed?.photoURL || parsed?.photo || null;
+        } catch {
+          // ignore storage error
+        }
+      }
+
+      if (isActive && !isActive()) return;
+
+      if (rawFound) {
+        const cleanOriginal = ensureHttps(rawFound.trim());
+        const normalized = normalizePhotoUrl(cleanOriginal);
+        setPrimaryPhotoUrl(normalized);
+        setFallbackPhotoUrl(
+          normalized !== cleanOriginal ? cleanOriginal : null
+        );
+        setUseFallbackUrl(false);
+        setImageError(false);
+
         try {
           const rawSession = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
           const parsed = rawSession ? JSON.parse(rawSession) : {};
           await AsyncStorage.setItem(
             SESSION_STORAGE_KEY,
-            JSON.stringify({ ...parsed, photoURL: resolved })
+            JSON.stringify({ ...parsed, photoURL: normalized || cleanOriginal })
           );
         } catch {
           // ignore storage error
         }
       } else {
-        try {
-          const rawSession = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
-          const parsed = rawSession ? JSON.parse(rawSession) : null;
-          setCachedPhotoUrl(normalizePhotoUrl(parsed?.photoURL || null));
-        } catch {
-          setCachedPhotoUrl(null);
-        }
+        setPrimaryPhotoUrl(null);
+        setFallbackPhotoUrl(null);
       }
+    },
+    []
+  );
+
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (!active) return;
+      setAuthUser(user);
+      void syncUserProfilePhoto(user, () => active);
     });
-    return () => unsubscribe();
-  }, []);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [syncUserProfilePhoto]);
 
   useEffect(() => {
     const subscription = DeviceEventEmitter.addListener(
@@ -304,14 +367,28 @@ export default function HomeScreen() {
     }
   }, []);
 
-  useEffect(() => {
-    void loadDashboardPrefs();
-  }, [loadDashboardPrefs]);
-
   useFocusEffect(
     useCallback(() => {
+      let active = true;
+      navigatingRef.current = false;
       void loadDashboardPrefs();
-    }, [loadDashboardPrefs])
+      void syncUserProfilePhoto(auth.currentUser, () => active);
+      return () => {
+        active = false;
+      };
+    }, [loadDashboardPrefs, syncUserProfilePhoto])
+  );
+
+  const navigateSafe = useCallback(
+    (route: string) => {
+      if (navigatingRef.current) return;
+      navigatingRef.current = true;
+      router.push(route as never);
+      setTimeout(() => {
+        navigatingRef.current = false;
+      }, 600);
+    },
+    [router]
   );
 
   const handleToggleLanguage = async (targetLang?: AppLanguage) => {
@@ -338,7 +415,7 @@ export default function HomeScreen() {
 
   const navigateFromDrawer = (route: string) => {
     closeDrawerWithSlide(() => {
-      router.push(route as never);
+      navigateSafe(route);
     });
   };
 
@@ -402,27 +479,29 @@ export default function HomeScreen() {
 
   const displaySub = authUser?.email || '';
 
-  const avatarPhotoUrl = useMemo(() => {
-    const providerPhoto = authUser?.providerData?.find(
-      (p) => p?.photoURL
-    )?.photoURL;
-    return normalizePhotoUrl(
-      authUser?.photoURL || providerPhoto || cachedPhotoUrl
-    );
-  }, [authUser?.photoURL, authUser?.providerData, cachedPhotoUrl]);
-
-  useEffect(() => {
-    setImageError(false);
-    setImageLoading(false);
-  }, [avatarPhotoUrl]);
+  const activePhotoUri = useMemo(() => {
+    if (useFallbackUrl && fallbackPhotoUrl) {
+      return fallbackPhotoUrl;
+    }
+    return primaryPhotoUrl;
+  }, [primaryPhotoUrl, fallbackPhotoUrl, useFallbackUrl]);
 
   const userInitials = useMemo(
     () => getInitials(displayName, authUser?.email),
     [displayName, authUser?.email]
   );
 
+  const handleAvatarLoadError = () => {
+    setImageLoading(false);
+    if (!useFallbackUrl && fallbackPhotoUrl) {
+      setUseFallbackUrl(true);
+    } else {
+      setImageError(true);
+    }
+  };
+
   const renderUserAvatar = (size: number, fontSize: number) => {
-    const showPhoto = Boolean(avatarPhotoUrl) && !imageError;
+    const showPhoto = Boolean(activePhotoUri) && !imageError;
 
     return (
       <View
@@ -431,19 +510,16 @@ export default function HomeScreen() {
           { width: size, height: size, borderRadius: size / 2 },
         ]}
       >
-        {showPhoto && avatarPhotoUrl ? (
+        {showPhoto && activePhotoUri ? (
           <>
             <Image
-              key={`${avatarPhotoUrl}-${size}`}
-              source={{ uri: avatarPhotoUrl }}
-              referrerPolicy="no-referrer"
+              key={`${activePhotoUri}-${size}`}
+              source={{ uri: activePhotoUri }}
               style={{ width: size, height: size, borderRadius: size / 2 }}
               resizeMode="cover"
+              onLoadStart={() => setImageLoading(true)}
               onLoad={() => setImageLoading(false)}
-              onError={() => {
-                setImageLoading(false);
-                setImageError(true);
-              }}
+              onError={handleAvatarLoadError}
             />
             {imageLoading && (
               <View style={styles.avatarLoaderOverlay}>
@@ -462,13 +538,13 @@ export default function HomeScreen() {
 
   return (
     <SafeAreaView style={styles.container}>
-      {/* Top Bar: বাঁদিকে মেনু বাটনের জায়গায় প্রোফাইল ছবি */}
+      {/* Top Bar: ড্রয়ার ওপেনার বাটনের জায়গায় প্রোফাইল ছবি */}
       <View style={styles.topBar}>
         <TouchableOpacity
           style={styles.topProfileTriggerBtn}
           onPress={() => setDrawerVisible(true)}
           accessibilityLabel="Open Navigation Drawer"
-          activeOpacity={0.8}
+          activeOpacity={0.75}
         >
           {renderUserAvatar(40, 14)}
         </TouchableOpacity>
@@ -489,7 +565,7 @@ export default function HomeScreen() {
           style={styles.topLangBtn}
           onPress={() => void handleToggleLanguage()}
           disabled={switchingLang}
-          activeOpacity={0.8}
+          activeOpacity={0.75}
         >
           <Ionicons name="language" size={14} color="#1E293B" />
           <Text style={styles.topLangBtnText}>
@@ -501,6 +577,7 @@ export default function HomeScreen() {
       <ScrollView
         contentContainerStyle={styles.scrollContainer}
         showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
       >
         {/* Hero Workspace Card */}
         <View style={styles.heroCard}>
@@ -518,7 +595,7 @@ export default function HomeScreen() {
               style={styles.heroLangPill}
               onPress={() => void handleToggleLanguage()}
               disabled={switchingLang}
-              activeOpacity={0.8}
+              activeOpacity={0.75}
             >
               <Ionicons name="language" size={13} color="#E2E8F0" />
               <Text style={styles.heroLangPillText}>
@@ -548,8 +625,8 @@ export default function HomeScreen() {
             <View style={styles.heroStatDivider} />
             <TouchableOpacity
               style={styles.heroStatAction}
-              onPress={() => router.push('/settings' as never)}
-              activeOpacity={0.8}
+              onPress={() => navigateSafe('/settings')}
+              activeOpacity={0.75}
             >
               <Ionicons name="options-outline" size={16} color="#93C5FD" />
               <Text style={styles.heroStatActionText}>
@@ -579,8 +656,8 @@ export default function HomeScreen() {
                 <TouchableOpacity
                   key={item.route}
                   style={styles.menuCard}
-                  activeOpacity={0.8}
-                  onPress={() => router.push(item.route as never)}
+                  activeOpacity={0.75}
+                  onPress={() => navigateSafe(item.route)}
                 >
                   <View
                     style={[
@@ -659,6 +736,7 @@ export default function HomeScreen() {
             <ScrollView
               contentContainerStyle={styles.drawerScrollContent}
               showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
             >
               <View style={styles.drawerTopHeader}>
                 <Text style={styles.drawerBrandLabel}>My Budget</Text>
@@ -672,7 +750,7 @@ export default function HomeScreen() {
                       ]}
                       onPress={() => void handleToggleLanguage('bn')}
                       disabled={switchingLang}
-                      activeOpacity={0.8}
+                      activeOpacity={0.75}
                     >
                       <Text
                         style={[
@@ -690,7 +768,7 @@ export default function HomeScreen() {
                       ]}
                       onPress={() => void handleToggleLanguage('en')}
                       disabled={switchingLang}
-                      activeOpacity={0.8}
+                      activeOpacity={0.75}
                     >
                       <Text
                         style={[
@@ -713,9 +791,9 @@ export default function HomeScreen() {
                 </View>
               </View>
 
-              {/* Drawer User Profile Card: ২য় জায়গায় প্রোফাইল ছবি */}
+              {/* Drawer User Profile Card: প্রোফাইল ছবি */}
               <View style={styles.userProfileCard}>
-                {renderUserAvatar(52, 18)}
+                {renderUserAvatar(54, 19)}
                 <View style={{ flex: 1 }}>
                   <Text style={styles.userNameText} numberOfLines={1}>
                     {displayName}
@@ -735,7 +813,6 @@ export default function HomeScreen() {
                 </View>
               </View>
 
-              {/* Navigation Section */}
               <View style={styles.navSectionBox}>
                 <Text style={styles.infoSectionTitle}>
                   {lang === 'bn' ? 'নেভিগেশন' : 'Navigation'}
@@ -769,7 +846,6 @@ export default function HomeScreen() {
                 </TouchableOpacity>
               </View>
 
-              {/* App Information */}
               <View style={styles.infoSectionBox}>
                 <Text style={styles.infoSectionTitle}>
                   {lang === 'bn' ? 'অ্যাপ তথ্য' : 'App Information'}
@@ -794,7 +870,6 @@ export default function HomeScreen() {
                 </View>
               </View>
 
-              {/* Developer Info */}
               <View style={styles.infoSectionBox}>
                 <Text style={styles.infoSectionTitle}>
                   {lang === 'bn' ? 'ডেভেলপার তথ্য' : 'Developer Info'}
@@ -818,12 +893,11 @@ export default function HomeScreen() {
                 </View>
               </View>
 
-              {/* Logout */}
               <TouchableOpacity
                 style={styles.drawerLogoutBtn}
                 onPress={handleLogout}
                 disabled={loggingOut}
-                activeOpacity={0.8}
+                activeOpacity={0.75}
               >
                 <Ionicons name="log-out-outline" size={20} color="#DC2626" />
                 <Text style={styles.drawerLogoutText}>

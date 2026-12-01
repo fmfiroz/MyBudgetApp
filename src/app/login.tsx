@@ -1,9 +1,11 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Link, useRouter } from 'expo-router';
 import {
   GoogleAuthProvider,
   signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
+  User,
 } from 'firebase/auth';
 import { useEffect, useState } from 'react';
 import {
@@ -24,6 +26,8 @@ import { startFirebaseSync, stopFirebaseSync } from '../utils/firebaseSync';
 const GOOGLE_WEB_CLIENT_ID =
   '659773105401-2pb5ef8c61qem8gqg4k5dvkh0sfeltcq.apps.googleusercontent.com';
 
+const SESSION_STORAGE_KEY = '@mybudget_auth_session_v1';
+
 interface NativeGoogleSigninModule {
   configure: (config: { webClientId: string; offlineAccess?: boolean }) => void;
   hasPlayServices: (opts?: { showPlayServicesUpdateDialog?: boolean }) => Promise<boolean>;
@@ -31,7 +35,8 @@ interface NativeGoogleSigninModule {
   signIn: () => Promise<{
     type?: string;
     idToken?: string | null;
-    data?: { idToken?: string | null };
+    data?: { idToken?: string | null; user?: { photo?: string | null; name?: string | null } };
+    user?: { photo?: string | null; name?: string | null };
   }>;
 }
 
@@ -69,9 +74,43 @@ export default function LoginScreen() {
     }
   }, []);
 
-  const finalizeRegisteredLogin = async (uid: string) => {
+  const persistSessionPhoto = async (
+    user: User,
+    fallbackPhoto?: string | null,
+    fallbackName?: string | null
+  ) => {
+    const providerPhoto = user.providerData?.find((p) => p?.photoURL)?.photoURL;
+    const photoUrl = user.photoURL || providerPhoto || fallbackPhoto || null;
+    const displayName = user.displayName || fallbackName || null;
+
+    try {
+      const existingRaw = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
+      const existing = existingRaw ? JSON.parse(existingRaw) : {};
+      await AsyncStorage.setItem(
+        SESSION_STORAGE_KEY,
+        JSON.stringify({
+          ...existing,
+          mode: 'registered',
+          userId: user.uid,
+          email: user.email ?? null,
+          displayName,
+          photoURL: photoUrl,
+          updatedAt: new Date().toISOString(),
+        })
+      );
+    } catch {
+      // ignore storage write error
+    }
+  };
+
+  const finalizeRegisteredLogin = async (
+    user: User,
+    fallbackPhoto?: string | null,
+    fallbackName?: string | null
+  ) => {
+    await persistSessionPhoto(user, fallbackPhoto, fallbackName);
     stopFirebaseSync();
-    await startFirebaseSync(uid);
+    await startFirebaseSync(user.uid);
   };
 
   const handleLogin = async () => {
@@ -89,7 +128,7 @@ export default function LoginScreen() {
         password
       );
 
-      await finalizeRegisteredLogin(userCred.user.uid);
+      await finalizeRegisteredLogin(userCred.user);
       router.replace('/');
     } catch (error: unknown) {
       const firebaseErr = error as { code?: string; message?: string };
@@ -121,7 +160,7 @@ export default function LoginScreen() {
         provider.setCustomParameters({ prompt: 'select_account' });
 
         const webCred = await signInWithPopup(auth, provider);
-        await finalizeRegisteredLogin(webCred.user.uid);
+        await finalizeRegisteredLogin(webCred.user);
         router.replace('/');
         return;
       }
@@ -150,6 +189,10 @@ export default function LoginScreen() {
 
       const idToken =
         signInResult?.data?.idToken ?? signInResult?.idToken ?? null;
+      const googlePhoto =
+        signInResult?.data?.user?.photo ?? signInResult?.user?.photo ?? null;
+      const googleName =
+        signInResult?.data?.user?.name ?? signInResult?.user?.name ?? null;
 
       if (!idToken) {
         throw new Error('Google ID Token পাওয়া যায়নি।');
@@ -158,7 +201,7 @@ export default function LoginScreen() {
       const googleCredential = GoogleAuthProvider.credential(idToken);
       const userCred = await signInWithCredential(auth, googleCredential);
 
-      await finalizeRegisteredLogin(userCred.user.uid);
+      await finalizeRegisteredLogin(userCred.user, googlePhoto, googleName);
       router.replace('/');
     } catch (error: unknown) {
       const errObj = error as { code?: string; message?: string };

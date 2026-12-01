@@ -2,8 +2,9 @@ import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Constants from 'expo-constants';
 import { doc, getDoc } from 'firebase/firestore';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
+  AppState,
   Linking,
   Modal,
   StyleSheet,
@@ -14,7 +15,15 @@ import {
 import { db } from '../firebase';
 
 const VERSION_CACHE_KEY = '@mybudget_version_control_cache_v1';
-const CHECK_COOLDOWN_MS = 15 * 60 * 1000; // ১৫ মিনিটে একবার সার্ভার চেক
+const CHECK_COOLDOWN_MS = 30 * 1000; // ৩০ সেকেন্ড কুলডাউন (টেস্ট ও বাস্তব ব্যবহারে দ্রুত সাড়া দেয়)
+
+interface VersionConfigDoc {
+  minRequiredVersion?: string;
+  playStoreUrl?: string;
+  storeUrl?: string;
+  updateMessage?: string;
+  forceUpdate?: boolean;
+}
 
 function isVersionOutdated(currentVersion: string, minVersion: string): boolean {
   const currentParts = currentVersion.split('.').map((n) => Number(n) || 0);
@@ -32,73 +41,89 @@ function isVersionOutdated(currentVersion: string, minVersion: string): boolean 
 
 export default function ForceUpdateModal() {
   const [updateRequired, setUpdateRequired] = useState(false);
-  const [storeUrl, setStoreUrl] = useState('');
+  const [storeUrl, setStoreUrl] = useState(
+    'https://play.google.com/store/apps/details?id=com.fmfiroz.MyBudgetApp'
+  );
   const [message, setMessage] = useState(
     'অ্যাপের নতুন ভার্সন এসেছে। ব্যবহার চালিয়ে যেতে অনুগ্রহ করে অ্যাপটি আপডেট করুন।'
   );
 
   const currentAppVersion =
     Constants.expoConfig?.version ||
-    (Constants.manifest2 as { extra?: { expoClient?: { version?: string } } } | null)
-      ?.extra?.expoClient?.version ||
+    (
+      Constants.manifest2 as {
+        extra?: { expoClient?: { version?: string } };
+      } | null
+    )?.extra?.expoClient?.version ||
     '1.0.0';
 
-  useEffect(() => {
-    let active = true;
-
-    const evaluateConfig = (data: {
-      minRequiredVersion?: string;
-      playStoreUrl?: string;
-      updateMessage?: string;
-    }) => {
-      if (!active) return;
-      const minRequired = String(data.minRequiredVersion || '1.0.0').trim();
-      if (isVersionOutdated(currentAppVersion, minRequired)) {
-        setStoreUrl(
-          String(data.playStoreUrl || '').trim() ||
-            'https://play.google.com/store/apps'
-        );
-        if (data.updateMessage && String(data.updateMessage).trim()) {
-          setMessage(String(data.updateMessage).trim());
-        }
-        setUpdateRequired(true);
-      } else {
-        setUpdateRequired(false);
+  const evaluateConfig = useCallback(
+    (data: VersionConfigDoc) => {
+      const resolvedUrl = String(
+        data.playStoreUrl || data.storeUrl || ''
+      ).trim();
+      if (resolvedUrl) {
+        setStoreUrl(resolvedUrl);
       }
-    };
 
-    const runCheck = async () => {
+      if (data.updateMessage && String(data.updateMessage).trim()) {
+        setMessage(String(data.updateMessage).trim());
+      }
+
+      // Firebase-এ স্পষ্টভাবে forceUpdate: false থাকলে আপডেট লক বন্ধ থাকবে
+      if (data.forceUpdate === false) {
+        setUpdateRequired(false);
+        return;
+      }
+
+      const minRequired = String(
+        data.minRequiredVersion || currentAppVersion
+      ).trim();
+      const outdatedByVersion = isVersionOutdated(
+        currentAppVersion,
+        minRequired
+      );
+      const forcedByFlag = data.forceUpdate === true;
+
+      setUpdateRequired(outdatedByVersion || forcedByFlag);
+    },
+    [currentAppVersion]
+  );
+
+  const runCheck = useCallback(
+    async (forceServerFetch = false, isActive?: () => boolean) => {
       try {
-        const cachedRaw = await AsyncStorage.getItem(VERSION_CACHE_KEY);
         let lastCheckedAt = 0;
+        const cachedRaw = await AsyncStorage.getItem(VERSION_CACHE_KEY);
 
         if (cachedRaw) {
           const parsed = JSON.parse(cachedRaw) as {
             checkedAt?: number;
-            config?: {
-              minRequiredVersion?: string;
-              playStoreUrl?: string;
-              updateMessage?: string;
-            };
+            config?: VersionConfigDoc;
           };
           lastCheckedAt = Number(parsed?.checkedAt) || 0;
-          if (parsed?.config) {
+          if (parsed?.config && (!isActive || isActive())) {
             evaluateConfig(parsed.config);
           }
         }
 
-        if (Date.now() - lastCheckedAt < CHECK_COOLDOWN_MS) {
+        if (
+          !forceServerFetch &&
+          Date.now() - lastCheckedAt < CHECK_COOLDOWN_MS
+        ) {
           return;
         }
 
         const snap = await getDoc(doc(db, 'appConfig', 'versionControl'));
-        if (!active || !snap.exists()) return;
+        if (isActive && !isActive()) return;
 
-        const data = snap.data() as {
-          minRequiredVersion?: string;
-          playStoreUrl?: string;
-          updateMessage?: string;
-        };
+        if (!snap.exists()) {
+          await AsyncStorage.removeItem(VERSION_CACHE_KEY);
+          setUpdateRequired(false);
+          return;
+        }
+
+        const data = snap.data() as VersionConfigDoc;
 
         await AsyncStorage.setItem(
           VERSION_CACHE_KEY,
@@ -108,25 +133,38 @@ export default function ForceUpdateModal() {
           })
         );
 
-        evaluateConfig(data);
+        if (!isActive || isActive()) {
+          evaluateConfig(data);
+        }
       } catch {
-        // কোটা শেষ বা নেটওয়ার্ক সমস্যা হলে অ্যাপ আটকে না রেখে স্বাভাবিকভাবে চলতে দিন
+        // নেটওয়ার্ক বা কোটা সমস্যা হলে অ্যাপ আটকে না রেখে স্বাভাবিকভাবে চলতে দিন
       }
-    };
+    },
+    [evaluateConfig]
+  );
 
-    void runCheck();
+  useEffect(() => {
+    let active = true;
+    void runCheck(true, () => active);
+
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active' && active) {
+        void runCheck(false, () => active);
+      }
+    });
 
     return () => {
       active = false;
+      subscription.remove();
     };
-  }, [currentAppVersion]);
+  }, [runCheck]);
 
   const handleOpenStore = async () => {
     if (!storeUrl) return;
     try {
       await Linking.openURL(storeUrl);
     } catch {
-      // লিংক ওপেন করতে না পারলে কিছু না করে লক ধরে রাখবে
+      // লিংক ওপেন করতে না পারলে লক ধরে রাখবে
     }
   };
 

@@ -1,8 +1,10 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Link, useRouter } from 'expo-router';
 import {
   GoogleAuthProvider,
   signInWithEmailAndPassword,
   signInWithPopup,
+  User,
 } from 'firebase/auth';
 import { useState } from 'react';
 import {
@@ -18,6 +20,8 @@ import {
 import { auth } from '../firebase';
 import { startFirebaseSync, stopFirebaseSync } from '../utils/firebaseSync';
 
+const SESSION_STORAGE_KEY = '@mybudget_auth_session_v1';
+
 export default function LoginScreen() {
   const router = useRouter();
   const [email, setEmail] = useState('');
@@ -29,9 +33,35 @@ export default function LoginScreen() {
     window.alert(`${title}\n\n${message}`);
   };
 
-  const finalizeRegisteredLogin = async (uid: string) => {
+  const persistSessionPhoto = async (user: User) => {
+    const providerPhoto = user.providerData?.find((p) => p?.photoURL)?.photoURL;
+    const photoUrl = user.photoURL || providerPhoto || null;
+    const displayName = user.displayName || null;
+
+    try {
+      const existingRaw = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
+      const existing = existingRaw ? JSON.parse(existingRaw) : {};
+      await AsyncStorage.setItem(
+        SESSION_STORAGE_KEY,
+        JSON.stringify({
+          ...existing,
+          mode: 'registered',
+          userId: user.uid,
+          email: user.email ?? null,
+          displayName,
+          photoURL: photoUrl,
+          updatedAt: new Date().toISOString(),
+        })
+      );
+    } catch {
+      // ignore storage write error
+    }
+  };
+
+  const finalizeRegisteredLogin = async (user: User) => {
+    await persistSessionPhoto(user);
     stopFirebaseSync();
-    await startFirebaseSync(uid);
+    await startFirebaseSync(user.uid);
   };
 
   const handleLogin = async () => {
@@ -48,7 +78,7 @@ export default function LoginScreen() {
         email.trim(),
         password
       );
-      await finalizeRegisteredLogin(credential.user.uid);
+      await finalizeRegisteredLogin(credential.user);
       router.replace('/');
     } catch (error: any) {
       const messages: Record<string, string> = {
@@ -76,7 +106,7 @@ export default function LoginScreen() {
       provider.setCustomParameters({ prompt: 'select_account' });
 
       const credential = await signInWithPopup(auth, provider);
-      await finalizeRegisteredLogin(credential.user.uid);
+      await finalizeRegisteredLogin(credential.user);
       router.replace('/');
     } catch (error: any) {
       showMessage(

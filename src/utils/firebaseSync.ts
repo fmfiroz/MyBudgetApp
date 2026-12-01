@@ -6,8 +6,10 @@ import {
   onSnapshot,
   setDoc,
 } from 'firebase/firestore';
-import { AppState, AppStateStatus } from 'react-native';
+import { AppState, AppStateStatus, DeviceEventEmitter } from 'react-native';
 import { auth, db } from '../firebase';
+
+export const DATA_SYNCED_EVENT = '@mybudget_data_synced_v1';
 
 const STATIC_SYNC_KEYS = [
   '@mybudget_app_language_v1',
@@ -47,7 +49,7 @@ let unsubscribeAppState: { remove: () => void } | null = null;
 let activeSyncUid: string | null = null;
 let syncSessionToken = 0;
 
-// কোটা শেষ হয়ে গেলে অ্যাপ ওপেন বা রিলোড না করা পর্যন্ত Firestore সিঙ্ক পজ রাখা হয়
+// কোটা শেষ হয়ে গেলে অ্যাপ ওপেন বা রিলোড না করা পর্যন্ত Firestore সিঙ্ক পজ রাখা হয়
 let quotaBlockedForSession = false;
 
 function isQuotaExhausted(error: unknown): boolean {
@@ -72,6 +74,10 @@ function tripQuotaBreaker(): void {
     clearTimeout(timer);
   }
   retryTimers.clear();
+}
+
+function resetQuotaBreaker(): void {
+  quotaBlockedForSession = false;
 }
 
 function canUseFirestore(): boolean {
@@ -329,6 +335,7 @@ export async function restoreAllFromFirebase(
 
   if (entries.length) {
     await AsyncStorage.multiSet(entries);
+    DeviceEventEmitter.emit(DATA_SYNCED_EVENT, { uid, count: entries.length });
   }
   return entries.length;
 }
@@ -393,7 +400,11 @@ export async function syncLocalToFirebaseSafely(
       tripQuotaBreaker();
       return;
     }
-    if (auth.currentUser?.uid === uid && !retryTimers.has(uid) && canUseFirestore()) {
+    if (
+      auth.currentUser?.uid === uid &&
+      !retryTimers.has(uid) &&
+      canUseFirestore()
+    ) {
       retryTimers.set(
         uid,
         setTimeout(() => {
@@ -424,7 +435,9 @@ export function stopFirebaseSync(): void {
 }
 
 export async function startFirebaseSync(uid: string): Promise<void> {
-  if (!uid || auth.currentUser?.uid !== uid || !canUseFirestore()) return;
+  if (!uid || auth.currentUser?.uid !== uid) return;
+
+  resetQuotaBreaker();
 
   if (activeSyncUid === uid && unsubscribeSnapshot) {
     void syncLocalToFirebaseSafely(uid);
@@ -452,7 +465,12 @@ export async function startFirebaseSync(uid: string): Promise<void> {
     if (!isValidSession()) return;
 
     for (const d of snap.docs) {
-      const p = d.data() as { key?: string; value?: unknown };
+      const p = d.data() as {
+        key?: string;
+        value?: unknown;
+        updatedAt?: unknown;
+        updatedAtMs?: unknown;
+      };
       if (!p.key || !isSyncKey(p.key)) continue;
       existingKeys.add(p.key);
       if (
@@ -460,6 +478,10 @@ export async function startFirebaseSync(uid: string): Promise<void> {
         p.value !== null &&
         pending[p.key] === undefined
       ) {
+        const remoteTs = toEpochMs(p.updatedAtMs ?? p.updatedAt);
+        if (remoteTs > 0) {
+          await setLocalUpdatedAt(uid, p.key, remoteTs);
+        }
         cloudEntriesToRestore.push([
           p.key,
           typeof p.value === 'string' ? p.value : JSON.stringify(p.value),
@@ -470,6 +492,10 @@ export async function startFirebaseSync(uid: string): Promise<void> {
     if (cloudEntriesToRestore.length) {
       await AsyncStorage.multiSet(cloudEntriesToRestore);
       if (!isValidSession()) return;
+      DeviceEventEmitter.emit(DATA_SYNCED_EVENT, {
+        uid,
+        count: cloudEntriesToRestore.length,
+      });
     }
 
     const localData = await collectLocalSyncData();
@@ -544,6 +570,10 @@ export async function startFirebaseSync(uid: string): Promise<void> {
       if (!isValidSession()) return;
       if (entries.length) {
         await AsyncStorage.multiSet(entries);
+        DeviceEventEmitter.emit(DATA_SYNCED_EVENT, {
+          uid,
+          count: entries.length,
+        });
       }
       void syncLocalToFirebaseSafely(uid);
     },

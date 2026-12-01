@@ -10,7 +10,7 @@ import {
 import * as SplashScreen from 'expo-splash-screen';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { StyleSheet, useColorScheme, View } from 'react-native';
+import { InteractionManager, StyleSheet, useColorScheme, View } from 'react-native';
 import ForceUpdateModal from '../components/ForceUpdateModal';
 import { auth } from '../firebase';
 import { startFirebaseSync, stopFirebaseSync } from '../utils/firebaseSync';
@@ -27,9 +27,10 @@ export default function RootLayout() {
   const segments = useSegments();
 
   const lastRedirectRef = useRef<string | null>(null);
+  const startedSyncUidRef = useRef<string | null>(null);
   const [layoutReady, setLayoutReady] = useState(false);
   const [authInitialized, setAuthInitialized] = useState(false);
-  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [currentUser, setCurrentUser] = useState<User | null>(auth.currentUser);
   const [onboardingChecked, setOnboardingChecked] = useState(false);
   const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState(false);
 
@@ -57,6 +58,7 @@ export default function RootLayout() {
       setAuthInitialized(true);
 
       if (!user) {
+        startedSyncUidRef.current = null;
         stopFirebaseSync();
         return;
       }
@@ -82,14 +84,22 @@ export default function RootLayout() {
         if (
           active &&
           currentOwner === user.uid &&
-          auth.currentUser?.uid === user.uid
+          auth.currentUser?.uid === user.uid &&
+          startedSyncUidRef.current !== user.uid
         ) {
-          void startFirebaseSync(user.uid);
-        } else {
+          startedSyncUidRef.current = user.uid;
+          InteractionManager.runAfterInteractions(() => {
+            if (active && auth.currentUser?.uid === user.uid) {
+              void startFirebaseSync(user.uid);
+            }
+          });
+        } else if (currentOwner !== user.uid) {
+          startedSyncUidRef.current = null;
           stopFirebaseSync();
         }
       } catch {
         if (active) {
+          startedSyncUidRef.current = null;
           stopFirebaseSync();
         }
       }
@@ -98,17 +108,20 @@ export default function RootLayout() {
     return () => {
       active = false;
       unsubscribe();
+      startedSyncUidRef.current = null;
       stopFirebaseSync();
     };
   }, [refreshOnboardingFlag]);
 
   useEffect(() => {
-    let active = true;
-    void refreshOnboardingFlag(() => active);
-    return () => {
-      active = false;
-    };
-  }, [segments, refreshOnboardingFlag]);
+    if (!onboardingChecked) {
+      let active = true;
+      void refreshOnboardingFlag(() => active);
+      return () => {
+        active = false;
+      };
+    }
+  }, [onboardingChecked, refreshOnboardingFlag]);
 
   useEffect(() => {
     if (!layoutReady || !authInitialized || !onboardingChecked) return;

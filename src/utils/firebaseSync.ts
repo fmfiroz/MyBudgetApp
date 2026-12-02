@@ -374,6 +374,7 @@ async function flushPendingChanges(uid: string): Promise<void> {
       },
       { merge: true }
     );
+    await setLocalUpdatedAt(uid, entry.key, tsMs);
 
     if ((await AsyncStorage.getItem(queueKey)) === raw) {
       await AsyncStorage.removeItem(queueKey);
@@ -453,6 +454,8 @@ export async function startFirebaseSync(uid: string): Promise<void> {
     auth.currentUser?.uid === uid &&
     canUseFirestore();
 
+  let initialSyncComplete = false;
+
   try {
     const snap = await getDocs(
       collection(db, 'users', uid, 'mybudget_backup')
@@ -478,10 +481,8 @@ export async function startFirebaseSync(uid: string): Promise<void> {
         p.value !== null &&
         pending[p.key] === undefined
       ) {
-        const remoteTs = toEpochMs(p.updatedAtMs ?? p.updatedAt);
-        if (remoteTs > 0) {
-          await setLocalUpdatedAt(uid, p.key, remoteTs);
-        }
+        const remoteTs = toEpochMs(p.updatedAtMs ?? p.updatedAt) || Date.now();
+        await setLocalUpdatedAt(uid, p.key, remoteTs);
         cloudEntriesToRestore.push([
           p.key,
           typeof p.value === 'string' ? p.value : JSON.stringify(p.value),
@@ -505,6 +506,7 @@ export async function startFirebaseSync(uid: string): Promise<void> {
       if (!isValidSession()) return;
       if (!existingKeys.has(key) && value !== undefined && value !== null) {
         const tsMs = (await getLocalUpdatedAt(uid, key)) || Date.now();
+        await setLocalUpdatedAt(uid, key, tsMs);
         await setDoc(
           doc(db, 'users', uid, 'mybudget_backup', toSafeDocId(key)),
           {
@@ -517,6 +519,8 @@ export async function startFirebaseSync(uid: string): Promise<void> {
         );
       }
     }
+
+    initialSyncComplete = true;
   } catch (error) {
     if (isQuotaExhausted(error)) {
       tripQuotaBreaker();
@@ -548,6 +552,7 @@ export async function startFirebaseSync(uid: string): Promise<void> {
           !payload.key ||
           !isSyncKey(payload.key) ||
           payload.value === undefined ||
+          payload.value === null ||
           pending[payload.key] !== undefined
         ) {
           continue;
@@ -556,7 +561,7 @@ export async function startFirebaseSync(uid: string): Promise<void> {
         const remoteTs = toEpochMs(payload.updatedAtMs ?? payload.updatedAt);
         const localTs = await getLocalUpdatedAt(uid, payload.key);
 
-        if (remoteTs >= localTs) {
+        if (!initialSyncComplete || remoteTs > localTs) {
           await setLocalUpdatedAt(uid, payload.key, remoteTs || Date.now());
           entries.push([
             payload.key,
@@ -575,7 +580,9 @@ export async function startFirebaseSync(uid: string): Promise<void> {
           count: entries.length,
         });
       }
-      void syncLocalToFirebaseSafely(uid);
+      if (initialSyncComplete) {
+        void syncLocalToFirebaseSafely(uid);
+      }
     },
     (error) => {
       if (isQuotaExhausted(error)) {

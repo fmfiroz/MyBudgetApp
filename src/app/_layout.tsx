@@ -10,7 +10,13 @@ import {
 import * as SplashScreen from 'expo-splash-screen';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { InteractionManager, StyleSheet, useColorScheme, View } from 'react-native';
+import {
+  AppState,
+  DeviceEventEmitter,
+  StyleSheet,
+  useColorScheme,
+  View,
+} from 'react-native';
 import ForceUpdateModal from '../components/ForceUpdateModal';
 import { auth } from '../firebase';
 import { startFirebaseSync, stopFirebaseSync } from '../utils/firebaseSync';
@@ -18,6 +24,7 @@ import { startFirebaseSync, stopFirebaseSync } from '../utils/firebaseSync';
 const LOCAL_DATA_OWNER_KEY = '@mybudget_local_data_owner_v1';
 const AUTH_SESSION_KEY = '@mybudget_auth_session_v1';
 export const ONBOARDING_COMPLETED_KEY = '@mybudget_onboarding_completed_v1';
+export const ONBOARDING_UPDATED_EVENT = '@mybudget_onboarding_updated_v1';
 
 void SplashScreen.preventAutoHideAsync();
 
@@ -51,6 +58,21 @@ export default function RootLayout() {
     let active = true;
     void refreshOnboardingFlag(() => active);
 
+    const onboardingSub = DeviceEventEmitter.addListener(
+      ONBOARDING_UPDATED_EVENT,
+      () => {
+        if (active) {
+          void refreshOnboardingFlag(() => active);
+        }
+      }
+    );
+
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && active) {
+        void refreshOnboardingFlag(() => active);
+      }
+    });
+
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (!active) return;
 
@@ -64,38 +86,33 @@ export default function RootLayout() {
       }
 
       try {
-        await AsyncStorage.setItem(
-          AUTH_SESSION_KEY,
-          JSON.stringify({
-            mode: 'registered',
-            userId: user.uid,
-            email: user.email ?? null,
-            displayName: user.displayName ?? null,
-            updatedAt: new Date().toISOString(),
-          })
-        );
+        await AsyncStorage.multiSet([
+          [
+            AUTH_SESSION_KEY,
+            JSON.stringify({
+              mode: 'registered',
+              userId: user.uid,
+              email: user.email ?? null,
+              displayName: user.displayName ?? null,
+              updatedAt: new Date().toISOString(),
+            }),
+          ],
+          [LOCAL_DATA_OWNER_KEY, user.uid],
+          [ONBOARDING_COMPLETED_KEY, 'true'],
+        ]);
 
-        const owner = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
-        if (!owner) {
-          await AsyncStorage.setItem(LOCAL_DATA_OWNER_KEY, user.uid);
+        if (active) {
+          setHasCompletedOnboarding(true);
+          setOnboardingChecked(true);
         }
 
-        const currentOwner = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
         if (
           active &&
-          currentOwner === user.uid &&
           auth.currentUser?.uid === user.uid &&
           startedSyncUidRef.current !== user.uid
         ) {
           startedSyncUidRef.current = user.uid;
-          InteractionManager.runAfterInteractions(() => {
-            if (active && auth.currentUser?.uid === user.uid) {
-              void startFirebaseSync(user.uid);
-            }
-          });
-        } else if (currentOwner !== user.uid) {
-          startedSyncUidRef.current = null;
-          stopFirebaseSync();
+          void startFirebaseSync(user.uid);
         }
       } catch {
         if (active) {
@@ -107,21 +124,13 @@ export default function RootLayout() {
 
     return () => {
       active = false;
+      onboardingSub.remove();
+      appStateSub.remove();
       unsubscribe();
       startedSyncUidRef.current = null;
       stopFirebaseSync();
     };
   }, [refreshOnboardingFlag]);
-
-  useEffect(() => {
-    if (!onboardingChecked) {
-      let active = true;
-      void refreshOnboardingFlag(() => active);
-      return () => {
-        active = false;
-      };
-    }
-  }, [onboardingChecked, refreshOnboardingFlag]);
 
   useEffect(() => {
     if (!layoutReady || !authInitialized || !onboardingChecked) return;
@@ -143,7 +152,9 @@ export default function RootLayout() {
       if (!isOnboardingScreen && !isAuthScreen) {
         targetRoute = '/onboarding';
       }
-    } else if (isOnboardingScreen || (currentRoute === '' && !isAuthScreen)) {
+    } else if (isOnboardingScreen) {
+      targetRoute = '/login';
+    } else if (currentRoute === '' && !isAuthScreen) {
       targetRoute = '/login';
     }
 

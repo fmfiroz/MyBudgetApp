@@ -21,12 +21,14 @@ import {
   View,
 } from 'react-native';
 import { auth } from '../firebase';
-import { startFirebaseSync, stopFirebaseSync } from '../utils/firebaseSync';
+import { startFirebaseSync } from '../utils/firebaseSync';
 
 const GOOGLE_WEB_CLIENT_ID =
   '659773105401-2pb5ef8c61qem8gqg4k5dvkh0sfeltcq.apps.googleusercontent.com';
 
 const SESSION_STORAGE_KEY = '@mybudget_auth_session_v1';
+const LOCAL_DATA_OWNER_KEY = '@mybudget_local_data_owner_v1';
+const ONBOARDING_COMPLETED_KEY = '@mybudget_onboarding_completed_v1';
 
 interface NativeGoogleSigninModule {
   configure: (config: { webClientId: string; offlineAccess?: boolean }) => void;
@@ -60,6 +62,7 @@ export default function LoginScreen() {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string>('');
 
   useEffect(() => {
     if (Platform.OS !== 'web' && NativeGoogleSignin) {
@@ -86,18 +89,22 @@ export default function LoginScreen() {
     try {
       const existingRaw = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
       const existing = existingRaw ? JSON.parse(existingRaw) : {};
-      await AsyncStorage.setItem(
-        SESSION_STORAGE_KEY,
-        JSON.stringify({
-          ...existing,
-          mode: 'registered',
-          userId: user.uid,
-          email: user.email ?? null,
-          displayName,
-          photoURL: photoUrl,
-          updatedAt: new Date().toISOString(),
-        })
-      );
+      await AsyncStorage.multiSet([
+        [
+          SESSION_STORAGE_KEY,
+          JSON.stringify({
+            ...existing,
+            mode: 'registered',
+            userId: user.uid,
+            email: user.email ?? null,
+            displayName,
+            photoURL: photoUrl,
+            updatedAt: new Date().toISOString(),
+          }),
+        ],
+        [LOCAL_DATA_OWNER_KEY, user.uid],
+        [ONBOARDING_COMPLETED_KEY, 'true'],
+      ]);
     } catch {
       // ignore storage write error
     }
@@ -108,8 +115,8 @@ export default function LoginScreen() {
     fallbackPhoto?: string | null,
     fallbackName?: string | null
   ) => {
+    setStatusMessage('Signing in & syncing cloud data...');
     await persistSessionPhoto(user, fallbackPhoto, fallbackName);
-    stopFirebaseSync();
     await startFirebaseSync(user.uid);
   };
 
@@ -120,6 +127,7 @@ export default function LoginScreen() {
     }
 
     setLoading(true);
+    setStatusMessage('Signing in...');
 
     try {
       const userCred = await signInWithEmailAndPassword(
@@ -148,11 +156,13 @@ export default function LoginScreen() {
       );
     } finally {
       setLoading(false);
+      setStatusMessage('');
     }
   };
 
   const handleGoogleLogin = async () => {
     setLoading(true);
+    setStatusMessage('Connecting to Google...');
 
     try {
       if (Platform.OS === 'web') {
@@ -218,6 +228,7 @@ export default function LoginScreen() {
       );
     } finally {
       setLoading(false);
+      setStatusMessage('');
     }
   };
 
@@ -285,7 +296,12 @@ export default function LoginScreen() {
             disabled={loading}
           >
             {loading ? (
-              <ActivityIndicator color="#FFFFFF" />
+              <View style={styles.loadingRow}>
+                <ActivityIndicator color="#FFFFFF" />
+                {!!statusMessage && (
+                  <Text style={styles.loadingText}>{statusMessage}</Text>
+                )}
+              </View>
             ) : (
               <Text style={styles.buttonText}>Sign In</Text>
             )}
@@ -389,6 +405,16 @@ const styles = StyleSheet.create({
     backgroundColor: '#2563EB',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  loadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  loadingText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '600',
   },
   dividerRow: {
     flexDirection: 'row',

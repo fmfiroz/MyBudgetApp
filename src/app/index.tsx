@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
+  DeviceEventEmitter,
   Dimensions,
   Modal,
   Platform,
@@ -23,16 +24,20 @@ import {
   DEFAULT_ENABLED_MODULE_IDS,
 } from '../constants/dashboardModules';
 import { auth } from '../firebase';
-import { stopFirebaseSync } from '../utils/firebaseSync';
-import {
-  AuthSessionState,
-  exitGuestSession,
-  getAuthSession,
-} from '../utils/guestAuthSync';
+import { DATA_SYNCED_EVENT, stopFirebaseSync } from '../utils/firebaseSync';
 
 type AppLanguage = 'en' | 'bn';
 
+interface StoredSessionInfo {
+  userId?: string;
+  email?: string | null;
+  displayName?: string | null;
+  photoURL?: string | null;
+}
+
 const LANGUAGE_STORAGE_KEY = '@mybudget_app_language_v1';
+const ONBOARDING_COMPLETED_KEY = '@mybudget_onboarding_completed_v1';
+const AUTH_SESSION_KEY = '@mybudget_auth_session_v1';
 
 export default function HomeScreen() {
   const router = useRouter();
@@ -43,10 +48,9 @@ export default function HomeScreen() {
   const [enabledModuleIds, setEnabledModuleIds] = useState<string[]>(
     DEFAULT_ENABLED_MODULE_IDS
   );
-  const [sessionState, setSessionState] = useState<AuthSessionState | null>(
+  const [sessionInfo, setSessionInfo] = useState<StoredSessionInfo | null>(
     null
   );
-  const [sessionLoaded, setSessionLoaded] = useState<boolean>(false);
   const [drawerVisible, setDrawerVisible] = useState<boolean>(false);
   const [loggingOut, setLoggingOut] = useState<boolean>(false);
 
@@ -55,16 +59,23 @@ export default function HomeScreen() {
 
   const loadDashboardPrefs = useCallback(async (isActive?: () => boolean) => {
     try {
-      const [savedLang, savedModules, currentSession] = await Promise.all([
+      const [savedLang, savedModules, rawSession] = await Promise.all([
         AsyncStorage.getItem(LANGUAGE_STORAGE_KEY),
         AsyncStorage.getItem(DASHBOARD_ENABLED_MODULES_KEY),
-        getAuthSession(),
+        AsyncStorage.getItem(AUTH_SESSION_KEY),
       ]);
 
       if (isActive && !isActive()) return;
 
-      setSessionState(currentSession);
-      setSessionLoaded(true);
+      if (rawSession) {
+        try {
+          setSessionInfo(JSON.parse(rawSession) as StoredSessionInfo);
+        } catch {
+          setSessionInfo(null);
+        }
+      } else {
+        setSessionInfo(null);
+      }
 
       if (savedLang === 'en' || savedLang === 'bn') {
         setLang(savedLang);
@@ -82,7 +93,6 @@ export default function HomeScreen() {
       setEnabledModuleIds(DEFAULT_ENABLED_MODULE_IDS);
     } catch {
       if (isActive && !isActive()) return;
-      setSessionLoaded(true);
       setEnabledModuleIds(DEFAULT_ENABLED_MODULE_IDS);
     }
   }, []);
@@ -90,8 +100,16 @@ export default function HomeScreen() {
   useEffect(() => {
     let active = true;
     void loadDashboardPrefs(() => active);
+
+    const syncSub = DeviceEventEmitter.addListener(DATA_SYNCED_EVENT, () => {
+      if (active) {
+        void loadDashboardPrefs(() => active);
+      }
+    });
+
     return () => {
       active = false;
+      syncSub.remove();
     };
   }, [loadDashboardPrefs]);
 
@@ -166,12 +184,9 @@ export default function HomeScreen() {
       setLoggingOut(true);
       stopFirebaseSync();
 
-      if (sessionState?.mode === 'guest') {
-        await exitGuestSession();
-      } else {
-        await signOut(auth);
-        await AsyncStorage.removeItem('@mybudget_auth_session_v1');
-      }
+      await signOut(auth);
+      await AsyncStorage.multiRemove([AUTH_SESSION_KEY]);
+      await AsyncStorage.setItem(ONBOARDING_COMPLETED_KEY, 'true');
 
       setDrawerVisible(false);
       router.replace('/login');
@@ -194,12 +209,8 @@ export default function HomeScreen() {
 
     const confirmMsg =
       lang === 'bn'
-        ? sessionState?.mode === 'guest'
-          ? 'Guest মোড থেকে বের হতে চান? আপনার Guest ডেটা লোকালি সংরক্ষিত থাকবে।'
-          : 'আপনি কি অ্যাকাউন্ট থেকে Logout করতে চান?'
-        : sessionState?.mode === 'guest'
-          ? 'Exit guest mode? Your guest data will remain saved locally.'
-          : 'Are you sure you want to logout from your account?';
+        ? 'আপনি কি অ্যাকাউন্ট থেকে Logout করতে চান?'
+        : 'Are you sure you want to logout from your account?';
 
     const runLogoutAfterClose = () => {
       closeDrawer(() => {
@@ -223,20 +234,12 @@ export default function HomeScreen() {
     }
   };
 
-  const isGuest =
-    sessionState?.mode === 'guest' || (sessionLoaded && !auth.currentUser);
-  const userName = isGuest
-    ? lang === 'bn'
-      ? 'গেস্ট ইউজার'
-      : 'Guest User'
-    : auth.currentUser?.displayName ||
-      sessionState?.displayName ||
-      'Account User';
-  const userEmail = isGuest
-    ? lang === 'bn'
-      ? 'লোকাল গেস্ট সেশন'
-      : 'Local Guest Session'
-    : auth.currentUser?.email || sessionState?.email || 'Signed In';
+  const userName =
+    auth.currentUser?.displayName ||
+    sessionInfo?.displayName ||
+    (lang === 'bn' ? 'অ্যাকাউন্ট ইউজার' : 'Account User');
+  const userEmail =
+    auth.currentUser?.email || sessionInfo?.email || 'Signed In';
 
   return (
     <SafeAreaView style={styles.container}>

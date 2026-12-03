@@ -3,6 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Print from 'expo-print';
 import { useRouter } from 'expo-router';
 import * as Sharing from 'expo-sharing';
+import { auth } from '../firebase';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -149,11 +150,11 @@ const getOrderedColumnsForReligion = (
   const study1Label =
     religion === 'islam'
       ? 'কুরআন অধ্যয়ন'
-      : religion === 'hindu'
+      : religion === 'hinduism'
         ? 'গীতা/ধর্মগ্রন্থ অধ্যয়ন'
-        : religion === 'christian'
+        : religion === 'christianity'
           ? 'বাইবেল অধ্যয়ন'
-          : religion === 'buddhist'
+          : religion === 'buddhism'
             ? 'ত্রিপিটক অধ্যয়ন'
             : 'ধর্মীয় গ্রন্থ অধ্যয়ন';
 
@@ -166,7 +167,7 @@ const getOrderedColumnsForReligion = (
   const prayerLabel =
     religion === 'islam'
       ? 'জামায়াতে নামাজ'
-      : religion === 'hindu'
+      : religion === 'hinduism'
         ? 'প্রার্থনা / পূজা'
         : 'প্রার্থনা / উপাসনা';
 
@@ -560,7 +561,8 @@ export default function SocialReligiousPage({
   );
   const [kormiName, setKormiName] = useState('');
 
-  const userSuffix = userId || 'guest';
+  const authenticatedUid = auth.currentUser?.uid;
+  const userSuffix = authenticatedUid || '__unauthenticated__';
   const monthStoragePrefix = `@MyBudgetApp_SocialReligious_${userSuffix}_`;
   const storageKey = `${monthStoragePrefix}${activeMonthKey}`;
   const globalReligionKey = `@MyBudgetApp_SocialReligious_DefaultReligion_${userSuffix}`;
@@ -711,6 +713,10 @@ export default function SocialReligiousPage({
   const saveSheetData = useCallback(
     async (updatedData: SocialReligiousSheetData | null) => {
       try {
+        if (!auth.currentUser?.uid) {
+          router.replace('/login');
+          return;
+        }
         setSheetData(updatedData);
         if (updatedData === null) {
           await AsyncStorage.removeItem(storageKey);

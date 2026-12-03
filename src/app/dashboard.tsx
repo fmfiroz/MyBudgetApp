@@ -21,7 +21,10 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { auth } from '../firebase';
-import { saveLocalData, stopFirebaseSync } from '../utils/firebaseSync';
+import {
+  prepareForLogout,
+  saveLocalData,
+} from '../utils/firebaseSync';
 
 export type AppLanguage = 'en' | 'bn';
 
@@ -41,6 +44,10 @@ export interface DashboardModuleItem {
 export const LANGUAGE_STORAGE_KEY = '@mybudget_app_language_v1';
 export const LANGUAGE_CHANGED_EVENT = 'mybudget_language_changed_v1';
 const SESSION_STORAGE_KEY = '@mybudget_auth_session_v1';
+
+function getUserSessionKey(uid: string): string {
+  return `${SESSION_STORAGE_KEY}_${uid}`;
+}
 export const DASHBOARD_ENABLED_MODULES_KEY = '@mybudget_dashboard_modules_v1';
 
 export const ALL_DASHBOARD_MODULES: DashboardModuleItem[] = [
@@ -280,9 +287,14 @@ export default function HomeScreen() {
       // ৩. AsyncStorage সেশন থেকে সংরক্ষিত ছবি পড়া
       if (!rawFound) {
         try {
-          const rawSession = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
+          const sessionKey = user?.uid
+            ? getUserSessionKey(user.uid)
+            : SESSION_STORAGE_KEY;
+          const rawSession = await AsyncStorage.getItem(sessionKey);
           const parsed = rawSession ? JSON.parse(rawSession) : null;
-          rawFound = parsed?.photoURL || parsed?.photo || null;
+          if (!user?.uid || parsed?.userId === user.uid) {
+            rawFound = parsed?.photoURL || parsed?.photo || null;
+          }
         } catch {
           // ignore storage error
         }
@@ -301,11 +313,18 @@ export default function HomeScreen() {
         setImageError(false);
 
         try {
-          const rawSession = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
+          const sessionKey = user?.uid
+            ? getUserSessionKey(user.uid)
+            : SESSION_STORAGE_KEY;
+          const rawSession = await AsyncStorage.getItem(sessionKey);
           const parsed = rawSession ? JSON.parse(rawSession) : {};
           await AsyncStorage.setItem(
-            SESSION_STORAGE_KEY,
-            JSON.stringify({ ...parsed, photoURL: normalized || cleanOriginal })
+            sessionKey,
+            JSON.stringify({
+              ...parsed,
+              userId: user?.uid,
+              photoURL: normalized || cleanOriginal,
+            })
           );
         } catch {
           // ignore storage error
@@ -423,7 +442,12 @@ export default function HomeScreen() {
     try {
       setLoggingOut(true);
       setDrawerVisible(false);
-      stopFirebaseSync();
+      const uid = auth.currentUser?.uid;
+      if (!uid) {
+        router.replace('/login');
+        return;
+      }
+      await prepareForLogout(uid);
 
       if (Platform.OS !== 'web') {
         try {
@@ -433,7 +457,12 @@ export default function HomeScreen() {
         }
       }
 
-      await AsyncStorage.removeItem(SESSION_STORAGE_KEY);
+      await AsyncStorage.multiRemove([
+        SESSION_STORAGE_KEY,
+        ...(auth.currentUser?.uid
+          ? [getUserSessionKey(auth.currentUser.uid)]
+          : []),
+      ]);
       if (auth.currentUser) {
         await signOut(auth);
       }

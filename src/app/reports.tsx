@@ -7,7 +7,6 @@ import {
   ActivityIndicator,
   Alert,
   DeviceEventEmitter,
-  InteractionManager,
   Modal,
   Platform,
   ScrollView,
@@ -616,14 +615,14 @@ export default function ReportsScreen() {
   useFocusEffect(
     useCallback(() => {
       let active = true;
-      const task = InteractionManager.runAfterInteractions(() => {
+      const timer = setTimeout(() => {
         if (active) {
           void loadAllRecords();
         }
-      });
+      }, 0);
       return () => {
         active = false;
-        task.cancel();
+        clearTimeout(timer);
       };
     }, [loadAllRecords])
   );

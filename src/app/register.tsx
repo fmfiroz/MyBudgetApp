@@ -20,7 +20,6 @@ import {
   View,
 } from 'react-native';
 import { auth } from '../firebase';
-import { startFirebaseSync, stopFirebaseSync } from '../utils/firebaseSync';
 
 const GOOGLE_WEB_CLIENT_ID =
   '659773105401-2pb5ef8c61qem8gqg4k5dvkh0sfeltcq.apps.googleusercontent.com';
@@ -73,8 +72,6 @@ export default function RegisterScreen() {
   }, []);
 
   const completeAccountSetup = async (uid: string) => {
-    stopFirebaseSync();
-    await startFirebaseSync(uid);
     router.replace('/');
   };
 

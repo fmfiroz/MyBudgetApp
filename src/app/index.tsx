@@ -24,7 +24,7 @@ import {
   DEFAULT_ENABLED_MODULE_IDS,
 } from '../constants/dashboardModules';
 import { auth } from '../firebase';
-import { DATA_SYNCED_EVENT, stopFirebaseSync } from '../utils/firebaseSync';
+import { DATA_SYNCED_EVENT, prepareForLogout } from '../utils/firebaseSync';
 
 type AppLanguage = 'en' | 'bn';
 
@@ -38,6 +38,10 @@ interface StoredSessionInfo {
 const LANGUAGE_STORAGE_KEY = '@mybudget_app_language_v1';
 const ONBOARDING_COMPLETED_KEY = '@mybudget_onboarding_completed_v1';
 const AUTH_SESSION_KEY = '@mybudget_auth_session_v1';
+
+function getUserSessionKey(uid: string): string {
+  return `${AUTH_SESSION_KEY}_${uid}`;
+}
 
 export default function HomeScreen() {
   const router = useRouter();
@@ -59,10 +63,13 @@ export default function HomeScreen() {
 
   const loadDashboardPrefs = useCallback(async (isActive?: () => boolean) => {
     try {
+      const uid = auth.currentUser?.uid;
       const [savedLang, savedModules, rawSession] = await Promise.all([
         AsyncStorage.getItem(LANGUAGE_STORAGE_KEY),
         AsyncStorage.getItem(DASHBOARD_ENABLED_MODULES_KEY),
-        AsyncStorage.getItem(AUTH_SESSION_KEY),
+        AsyncStorage.getItem(
+          uid ? getUserSessionKey(uid) : AUTH_SESSION_KEY
+        ),
       ]);
 
       if (isActive && !isActive()) return;
@@ -182,10 +189,18 @@ export default function HomeScreen() {
   const performLogout = async () => {
     try {
       setLoggingOut(true);
-      stopFirebaseSync();
+      const uid = auth.currentUser?.uid;
+      if (!uid) {
+        router.replace('/login');
+        return;
+      }
+      await prepareForLogout(uid);
 
       await signOut(auth);
-      await AsyncStorage.multiRemove([AUTH_SESSION_KEY]);
+      await AsyncStorage.multiRemove([
+        AUTH_SESSION_KEY,
+        ...(uid ? [getUserSessionKey(uid)] : []),
+      ]);
       await AsyncStorage.setItem(ONBOARDING_COMPLETED_KEY, 'true');
 
       setDrawerVisible(false);

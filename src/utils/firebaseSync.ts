@@ -41,6 +41,9 @@ const SYNC_PREFIXES = [
 const PENDING_PREFIX = '@mybudget_sync_pending_v1_';
 const META_TIME_PREFIX = '@mybudget_sync_ts_v1_';
 const PROFILE_SNAPSHOT_PREFIX = '@mybudget_profile_snapshot_v1_';
+const LOCAL_DATA_OWNER_KEY = '@mybudget_local_data_owner_v1';
+const USER_SNAPSHOT_PREFIX = '@mybudget_user_snapshot_v1_';
+const PRESERVED_UNOWNED_BACKUP_KEY = '@mybudget_preserved_unowned_v1';
 
 const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const syncQueues = new Map<string, Promise<void>>();
@@ -48,6 +51,8 @@ let unsubscribeSnapshot: (() => void) | null = null;
 let unsubscribeAppState: { remove: () => void } | null = null;
 let activeSyncUid: string | null = null;
 let syncSessionToken = 0;
+let accountTransitionEpoch = 0;
+let accountTransitionQueue: Promise<void> = Promise.resolve();
 
 // কোটা শেষ হয়ে গেলে অ্যাপ ওপেন বা রিলোড না করা পর্যন্ত Firestore সিঙ্ক পজ রাখা হয়
 let quotaBlockedForSession = false;
@@ -109,6 +114,247 @@ export function isSyncKey(key: string): boolean {
     STATIC_SYNC_KEYS.includes(key) ||
     SYNC_PREFIXES.some((prefix) => key.startsWith(prefix))
   );
+}
+
+function userSnapshotKey(uid: string, storageKey: string): string {
+  return `${USER_SNAPSHOT_PREFIX}${uid}_${encodeURIComponent(storageKey)}`;
+}
+
+function isUserSnapshotKeyForUid(value: string, uid: string): boolean {
+  return value.startsWith(`${USER_SNAPSHOT_PREFIX}${uid}_`);
+}
+
+async function snapshotLocalSyncData(ownerUid: string): Promise<void> {
+  const allKeys = await AsyncStorage.getAllKeys();
+  const syncKeys = allKeys.filter(isSyncKey);
+  const pairs = syncKeys.length ? await AsyncStorage.multiGet(syncKeys) : [];
+  const entries: [string, string][] = [];
+
+  for (const [key, raw] of pairs) {
+    if (raw !== null) {
+      entries.push([userSnapshotKey(ownerUid, key), raw]);
+    }
+  }
+
+  if (entries.length) {
+    await AsyncStorage.multiSet(entries);
+  }
+}
+
+async function clearLocalSyncData(): Promise<void> {
+  const allKeys = await AsyncStorage.getAllKeys();
+  const syncKeys = allKeys.filter(isSyncKey);
+  if (syncKeys.length) {
+    await AsyncStorage.multiRemove(syncKeys);
+  }
+}
+
+async function restoreUserSnapshot(uid: string): Promise<void> {
+  const allKeys = await AsyncStorage.getAllKeys();
+  const snapshotKeys = allKeys.filter((key) =>
+    isUserSnapshotKeyForUid(key, uid)
+  );
+  const pairs = snapshotKeys.length
+    ? await AsyncStorage.multiGet(snapshotKeys)
+    : [];
+  const entries: [string, string][] = [];
+
+  for (const [snapshotKey, raw] of pairs) {
+    if (raw === null) continue;
+    const prefix = `${USER_SNAPSHOT_PREFIX}${uid}_`;
+    const encodedKey = snapshotKey.slice(prefix.length);
+    const storageKey = decodeURIComponent(encodedKey);
+    if (isSyncKey(storageKey)) {
+      entries.push([storageKey, raw]);
+    }
+  }
+
+  if (entries.length) {
+    await AsyncStorage.multiSet(entries);
+  }
+}
+
+async function snapshotIsVerified(ownerUid: string): Promise<boolean> {
+  const allKeys = await AsyncStorage.getAllKeys();
+  const syncKeys = allKeys.filter(isSyncKey);
+  const activePairs = syncKeys.length
+    ? await AsyncStorage.multiGet(syncKeys)
+    : [];
+
+  for (const [storageKey, activeRaw] of activePairs) {
+    const snapshotRaw = await AsyncStorage.getItem(
+      userSnapshotKey(ownerUid, storageKey)
+    );
+    if (snapshotRaw !== activeRaw) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function preserveUnownedLocalData(): Promise<void> {
+  const existing = await AsyncStorage.getItem(PRESERVED_UNOWNED_BACKUP_KEY);
+  const allKeys = await AsyncStorage.getAllKeys();
+  const syncKeys = allKeys.filter(isSyncKey);
+  const pairs = syncKeys.length ? await AsyncStorage.multiGet(syncKeys) : [];
+  const entries: Record<string, string> = {};
+  const snapshots: Record<string, string> = {};
+
+  if (existing) {
+    try {
+      const parsed = JSON.parse(existing) as { entries?: Record<string, string> };
+      if (parsed.entries && typeof parsed.entries === 'object') {
+        Object.assign(entries, parsed.entries);
+      }
+    } catch {
+      // Existing malformed backup is left intact and no data is added until it is recoverable.
+      return;
+    }
+  }
+
+  for (const [key, raw] of pairs) {
+    if (raw !== null) entries[key] = raw;
+  }
+
+  const guestSnapshotKeys = allKeys.filter((key) =>
+    key.startsWith(`${USER_SNAPSHOT_PREFIX}guest_`)
+  );
+  const guestSnapshotPairs = guestSnapshotKeys.length
+    ? await AsyncStorage.multiGet(guestSnapshotKeys)
+    : [];
+  for (const [key, raw] of guestSnapshotPairs) {
+    if (raw !== null) snapshots[key] = raw;
+  }
+
+  await AsyncStorage.setItem(
+    PRESERVED_UNOWNED_BACKUP_KEY,
+    JSON.stringify({
+      app: 'My Budget',
+      preservedAt: new Date().toISOString(),
+      entries,
+      guestSnapshots: snapshots,
+    })
+  );
+}
+
+export async function verifyPreservedUnownedBackup(): Promise<boolean> {
+  const raw = await AsyncStorage.getItem(PRESERVED_UNOWNED_BACKUP_KEY);
+  if (!raw) return true;
+  try {
+    const parsed = JSON.parse(raw) as { entries?: Record<string, string> };
+    return !!parsed.entries && typeof parsed.entries === 'object';
+  } catch {
+    return false;
+  }
+}
+
+export async function createPreservedLocalDataBackupJson(): Promise<string> {
+  const raw = await AsyncStorage.getItem(PRESERVED_UNOWNED_BACKUP_KEY);
+  if (raw) {
+    try {
+      JSON.parse(raw);
+      return raw;
+    } catch {
+      // Continue below and preserve available live local data instead.
+    }
+  }
+
+  await preserveUnownedLocalData();
+  const preserved = await AsyncStorage.getItem(PRESERVED_UNOWNED_BACKUP_KEY);
+  if (!preserved) {
+    throw new Error('Unable to create a recoverable local backup.');
+  }
+  return preserved;
+}
+
+export async function prepareForLogout(targetUid: string): Promise<void> {
+  if (!targetUid || auth.currentUser?.uid !== targetUid) {
+    throw new Error('Logout UID no longer matches the authenticated user.');
+  }
+  const ownerUid = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
+  if (!ownerUid) return;
+  if (ownerUid !== targetUid) {
+    throw new Error('Logout owner no longer matches the authenticated user.');
+  }
+  await snapshotLocalSyncData(ownerUid);
+  if (!(await snapshotIsVerified(ownerUid))) {
+    throw new Error('Unable to verify the previous user snapshot.');
+  }
+}
+
+export async function activateSignedOutStorage(): Promise<void> {
+  const epoch = ++accountTransitionEpoch;
+  stopFirebaseSync();
+
+  const transition = accountTransitionQueue
+    .catch(() => undefined)
+    .then(async () => {
+      if (epoch !== accountTransitionEpoch) return;
+
+      const ownerUid = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
+      if (ownerUid) {
+        await snapshotLocalSyncData(ownerUid);
+        if (!(await snapshotIsVerified(ownerUid))) {
+          throw new Error('Unable to verify the signed-out user snapshot.');
+        }
+      } else {
+        await preserveUnownedLocalData();
+      }
+
+      if (epoch !== accountTransitionEpoch) return;
+      await clearLocalSyncData();
+      await AsyncStorage.removeItem(LOCAL_DATA_OWNER_KEY);
+    });
+
+  accountTransitionQueue = transition;
+  await transition;
+}
+
+export async function activateUserStorage(uid: string): Promise<void> {
+  if (!uid || auth.currentUser?.uid !== uid) return;
+
+  const epoch = ++accountTransitionEpoch;
+  stopFirebaseSync();
+
+  const transition = accountTransitionQueue
+    .catch(() => undefined)
+    .then(async () => {
+      if (epoch !== accountTransitionEpoch) return;
+      if (auth.currentUser?.uid !== uid) return;
+
+      const ownerUid = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
+      if (ownerUid === uid) {
+        if (epoch !== accountTransitionEpoch) return;
+        if (auth.currentUser?.uid !== uid) return;
+        await startFirebaseSync(uid);
+        return;
+      }
+
+      if (!ownerUid) {
+        await preserveUnownedLocalData();
+      } else {
+        await snapshotLocalSyncData(ownerUid);
+        if (!(await snapshotIsVerified(ownerUid))) {
+          throw new Error('Unable to verify the previous user snapshot.');
+        }
+      }
+
+      if (epoch !== accountTransitionEpoch || auth.currentUser?.uid !== uid) {
+        return;
+      }
+
+      await clearLocalSyncData();
+      await AsyncStorage.setItem(LOCAL_DATA_OWNER_KEY, uid);
+      await restoreUserSnapshot(uid);
+
+      if (epoch !== accountTransitionEpoch || auth.currentUser?.uid !== uid) {
+        return;
+      }
+      await startFirebaseSync(uid);
+    });
+
+  accountTransitionQueue = transition;
+  await transition;
 }
 
 function parseStoredValue(raw: string): unknown {
@@ -245,7 +491,6 @@ export async function saveSnapshotToFirebase(
     if (!isSyncKey(key) || value === undefined || value === null) continue;
 
     const nowMs = Date.now();
-    await setLocalUpdatedAt(targetUid, key, nowMs);
     try {
       await setDoc(
         doc(db, 'users', targetUid, 'mybudget_backup', toSafeDocId(key)),
@@ -257,6 +502,7 @@ export async function saveSnapshotToFirebase(
         },
         { merge: true }
       );
+      await setLocalUpdatedAt(targetUid, key, nowMs);
       count++;
     } catch (error) {
       if (isQuotaExhausted(error)) {
@@ -296,6 +542,8 @@ export async function saveLocalData(
 
   const uid = auth.currentUser?.uid;
   if (!uid || auth.currentUser?.uid !== uid) return;
+  const ownerUid = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
+  if (ownerUid !== uid) return;
 
   await setLocalUpdatedAt(uid, storageKey, nowMs);
   await queuePendingChange(uid, storageKey, parsed, nowMs);
@@ -427,11 +675,10 @@ export function stopFirebaseSync(): void {
   unsubscribeSnapshot = null;
   unsubscribeAppState?.remove();
   unsubscribeAppState = null;
-  if (activeSyncUid) {
-    const timer = retryTimers.get(activeSyncUid);
-    if (timer) clearTimeout(timer);
-    retryTimers.delete(activeSyncUid);
+  for (const timer of retryTimers.values()) {
+    clearTimeout(timer);
   }
+  retryTimers.clear();
   activeSyncUid = null;
 }
 
@@ -476,12 +723,16 @@ export async function startFirebaseSync(uid: string): Promise<void> {
       };
       if (!p.key || !isSyncKey(p.key)) continue;
       existingKeys.add(p.key);
+      const remoteTs =
+        toEpochMs(p.updatedAtMs ?? p.updatedAt);
+      const localTs =
+        await getLocalUpdatedAt(uid, p.key);
       if (
         p.value !== undefined &&
         p.value !== null &&
-        pending[p.key] === undefined
+        pending[p.key] === undefined &&
+        remoteTs > localTs
       ) {
-        const remoteTs = toEpochMs(p.updatedAtMs ?? p.updatedAt) || Date.now();
         await setLocalUpdatedAt(uid, p.key, remoteTs);
         cloudEntriesToRestore.push([
           p.key,

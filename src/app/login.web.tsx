@@ -18,9 +18,12 @@ import {
   View,
 } from 'react-native';
 import { auth } from '../firebase';
-import { startFirebaseSync, stopFirebaseSync } from '../utils/firebaseSync';
 
 const SESSION_STORAGE_KEY = '@mybudget_auth_session_v1';
+
+function getUserSessionKey(uid: string): string {
+  return `${SESSION_STORAGE_KEY}_${uid}`;
+}
 
 export default function LoginScreen() {
   const router = useRouter();
@@ -41,18 +44,19 @@ export default function LoginScreen() {
     try {
       const existingRaw = await AsyncStorage.getItem(SESSION_STORAGE_KEY);
       const existing = existingRaw ? JSON.parse(existingRaw) : {};
-      await AsyncStorage.setItem(
-        SESSION_STORAGE_KEY,
-        JSON.stringify({
-          ...existing,
-          mode: 'registered',
-          userId: user.uid,
-          email: user.email ?? null,
-          displayName,
-          photoURL: photoUrl,
-          updatedAt: new Date().toISOString(),
-        })
-      );
+      const session = {
+        ...existing,
+        mode: 'registered',
+        userId: user.uid,
+        email: user.email ?? null,
+        displayName,
+        photoURL: photoUrl,
+        updatedAt: new Date().toISOString(),
+      };
+      await AsyncStorage.multiSet([
+        [SESSION_STORAGE_KEY, JSON.stringify(session)],
+        [getUserSessionKey(user.uid), JSON.stringify(session)],
+      ]);
     } catch {
       // ignore storage write error
     }
@@ -60,8 +64,6 @@ export default function LoginScreen() {
 
   const finalizeRegisteredLogin = async (user: User) => {
     await persistSessionPhoto(user);
-    stopFirebaseSync();
-    await startFirebaseSync(user.uid);
   };
 
   const handleLogin = async () => {

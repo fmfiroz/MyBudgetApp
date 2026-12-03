@@ -23,8 +23,8 @@ export default function AppTabs() {
           <TabTrigger name="home" href="/">
             <ThemedText type="small">Home</ThemedText>
           </TabTrigger>
-          <TabTrigger name="explore" href="/explore">
-            <ThemedText type="small">Explore</ThemedText>
+          <TabTrigger name="dashboard" href="/dashboard">
+            <ThemedText type="small">Dashboard</ThemedText>
           </TabTrigger>
         </CustomTabList>
       </TabList>

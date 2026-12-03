@@ -21,14 +21,16 @@ import {
   View,
 } from 'react-native';
 import { auth } from '../firebase';
-import { startFirebaseSync } from '../utils/firebaseSync';
 
 const GOOGLE_WEB_CLIENT_ID =
   '659773105401-2pb5ef8c61qem8gqg4k5dvkh0sfeltcq.apps.googleusercontent.com';
 
 const SESSION_STORAGE_KEY = '@mybudget_auth_session_v1';
-const LOCAL_DATA_OWNER_KEY = '@mybudget_local_data_owner_v1';
 const ONBOARDING_COMPLETED_KEY = '@mybudget_onboarding_completed_v1';
+
+function getUserSessionKey(uid: string): string {
+  return `${SESSION_STORAGE_KEY}_${uid}`;
+}
 
 interface NativeGoogleSigninModule {
   configure: (config: { webClientId: string; offlineAccess?: boolean }) => void;
@@ -102,7 +104,17 @@ export default function LoginScreen() {
             updatedAt: new Date().toISOString(),
           }),
         ],
-        [LOCAL_DATA_OWNER_KEY, user.uid],
+        [
+          getUserSessionKey(user.uid),
+          JSON.stringify({
+          mode: 'registered',
+          userId: user.uid,
+          email: user.email ?? null,
+          displayName,
+          photoURL: photoUrl,
+          updatedAt: new Date().toISOString(),
+          }),
+        ],
         [ONBOARDING_COMPLETED_KEY, 'true'],
       ]);
     } catch {
@@ -117,7 +129,6 @@ export default function LoginScreen() {
   ) => {
     setStatusMessage('Signing in & syncing cloud data...');
     await persistSessionPhoto(user, fallbackPhoto, fallbackName);
-    await startFirebaseSync(user.uid);
   };
 
   const handleLogin = async () => {

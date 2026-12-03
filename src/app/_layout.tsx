@@ -19,9 +19,13 @@ import {
 } from 'react-native';
 import ForceUpdateModal from '../components/ForceUpdateModal';
 import { auth } from '../firebase';
-import { startFirebaseSync, stopFirebaseSync } from '../utils/firebaseSync';
+import {
+  activateSignedOutStorage,
+  activateUserStorage,
+  startFirebaseSync,
+  stopFirebaseSync,
+} from '../utils/firebaseSync';
 
-const LOCAL_DATA_OWNER_KEY = '@mybudget_local_data_owner_v1';
 const AUTH_SESSION_KEY = '@mybudget_auth_session_v1';
 export const ONBOARDING_COMPLETED_KEY = '@mybudget_onboarding_completed_v1';
 export const ONBOARDING_UPDATED_EVENT = '@mybudget_onboarding_updated_v1';
@@ -35,6 +39,7 @@ export default function RootLayout() {
 
   const lastRedirectRef = useRef<string | null>(null);
   const startedSyncUidRef = useRef<string | null>(null);
+  const authCallbackEpochRef = useRef(0);
   const [layoutReady, setLayoutReady] = useState(false);
   const [authInitialized, setAuthInitialized] = useState(false);
   const [currentUser, setCurrentUser] = useState<User | null>(auth.currentUser);
@@ -76,16 +81,33 @@ export default function RootLayout() {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (!active) return;
 
+      const epoch = ++authCallbackEpochRef.current;
       setCurrentUser(user);
-      setAuthInitialized(true);
 
       if (!user) {
         startedSyncUidRef.current = null;
         stopFirebaseSync();
+        try {
+          await activateSignedOutStorage();
+        } catch {
+          // Keep the previous snapshot intact and require auth initialization to continue.
+        }
+        if (active && epoch === authCallbackEpochRef.current) {
+          setAuthInitialized(true);
+        }
         return;
       }
 
       try {
+        await activateUserStorage(user.uid);
+        if (
+          !active ||
+          epoch !== authCallbackEpochRef.current ||
+          auth.currentUser?.uid !== user.uid
+        ) {
+          return;
+        }
+
         await AsyncStorage.multiSet([
           [
             AUTH_SESSION_KEY,
@@ -97,7 +119,17 @@ export default function RootLayout() {
               updatedAt: new Date().toISOString(),
             }),
           ],
-          [LOCAL_DATA_OWNER_KEY, user.uid],
+          [
+            `${AUTH_SESSION_KEY}_${user.uid}`,
+            JSON.stringify({
+              mode: 'registered',
+              userId: user.uid,
+              email: user.email ?? null,
+              displayName: user.displayName ?? null,
+              photoURL: user.photoURL ?? null,
+              updatedAt: new Date().toISOString(),
+            }),
+          ],
           [ONBOARDING_COMPLETED_KEY, 'true'],
         ]);
 
@@ -114,10 +146,14 @@ export default function RootLayout() {
           startedSyncUidRef.current = user.uid;
           void startFirebaseSync(user.uid);
         }
+        if (active) {
+          setAuthInitialized(true);
+        }
       } catch {
         if (active) {
           startedSyncUidRef.current = null;
           stopFirebaseSync();
+          setAuthInitialized(true);
         }
       }
     });
@@ -191,7 +227,6 @@ export default function RootLayout() {
           <Stack.Screen name="register" />
           <Stack.Screen name="forgot-password" />
           <Stack.Screen name="dashboard" />
-          <Stack.Screen name="explore" />
           <Stack.Screen name="budget" />
           <Stack.Screen name="shop-debt" />
           <Stack.Screen name="social-religious" />

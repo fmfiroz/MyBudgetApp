@@ -10,6 +10,8 @@ import { AppState, AppStateStatus, DeviceEventEmitter } from 'react-native';
 import { auth, db } from '../firebase';
 
 export const DATA_SYNCED_EVENT = '@mybudget_data_synced_v1';
+const INITIAL_CLOUD_READ_TIMEOUT_MS = 10000;
+const INITIAL_SYNC_RETRY_DELAY_MS = 30000;
 
 const STATIC_SYNC_KEYS = [
   '@mybudget_app_language_v1',
@@ -46,10 +48,12 @@ const USER_SNAPSHOT_PREFIX = '@mybudget_user_snapshot_v1_';
 const PRESERVED_UNOWNED_BACKUP_KEY = '@mybudget_preserved_unowned_v1';
 
 const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const initialSyncRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const syncQueues = new Map<string, Promise<void>>();
 let unsubscribeSnapshot: (() => void) | null = null;
 let unsubscribeAppState: { remove: () => void } | null = null;
 let activeSyncUid: string | null = null;
+let cloudInitializedUid: string | null = null;
 let syncSessionToken = 0;
 let accountTransitionEpoch = 0;
 let accountTransitionQueue: Promise<void> = Promise.resolve();
@@ -79,6 +83,10 @@ function tripQuotaBreaker(): void {
     clearTimeout(timer);
   }
   retryTimers.clear();
+  for (const timer of initialSyncRetryTimers.values()) {
+    clearTimeout(timer);
+  }
+  initialSyncRetryTimers.clear();
 }
 
 function resetQuotaBreaker(): void {
@@ -107,6 +115,14 @@ function isPendingKeyForUid(value: string, uid: string): boolean {
 
 function localTimestampKey(uid: string, key: string): string {
   return `${META_TIME_PREFIX}${uid}_${encodeURIComponent(key)}`;
+}
+
+function enqueueAccountOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const transition = accountTransitionQueue
+    .catch(() => undefined)
+    .then(operation);
+  accountTransitionQueue = transition.then(() => undefined);
+  return transition;
 }
 
 export function isSyncKey(key: string): boolean {
@@ -326,7 +342,6 @@ export async function activateUserStorage(uid: string): Promise<void> {
       if (ownerUid === uid) {
         if (epoch !== accountTransitionEpoch) return;
         if (auth.currentUser?.uid !== uid) return;
-        await startFirebaseSync(uid);
         return;
       }
 
@@ -350,7 +365,6 @@ export async function activateUserStorage(uid: string): Promise<void> {
       if (epoch !== accountTransitionEpoch || auth.currentUser?.uid !== uid) {
         return;
       }
-      await startFirebaseSync(uid);
     });
 
   accountTransitionQueue = transition;
@@ -366,17 +380,39 @@ function parseStoredValue(raw: string): unknown {
 }
 
 function toEpochMs(ts: unknown): number {
-  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  if (typeof ts === 'number' && Number.isFinite(ts) && ts >= 0) return ts;
   if (typeof ts === 'string') {
-    const parsed = Date.parse(ts);
-    if (!Number.isNaN(parsed)) return parsed;
+    const trimmed = ts.trim();
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      return Number.isFinite(numeric) ? numeric : 0;
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  if (ts && typeof ts === 'object') {
+    const value = ts as {
+      toDate?: () => Date;
+      seconds?: number;
+      nanoseconds?: number;
+    };
+    if (typeof value.toDate === 'function') {
+      const parsed = value.toDate().getTime();
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    if (typeof value.seconds === 'number') {
+      const timestamp =
+        value.seconds * 1000 + (value.nanoseconds || 0) / 1_000_000;
+      if (Number.isFinite(timestamp) && timestamp >= 0) return timestamp;
+    }
   }
   return 0;
 }
 
 async function getLocalUpdatedAt(uid: string, key: string): Promise<number> {
   const raw = await AsyncStorage.getItem(localTimestampKey(uid, key));
-  return raw ? Number(raw) || 0 : 0;
+  const timestamp = raw ? Number(raw) : 0;
+  return Number.isFinite(timestamp) && timestamp >= 0 ? timestamp : 0;
 }
 
 async function setLocalUpdatedAt(
@@ -445,15 +481,24 @@ export async function getPendingLocalChangesForUser(
 export async function fetchAllFirebaseData(
   targetUid: string
 ): Promise<Record<string, unknown>> {
-  if (auth.currentUser?.uid !== targetUid || !canUseFirestore()) {
+  if (auth.currentUser?.uid !== targetUid) {
+    console.warn('[FirebaseSync] Skipped fetch because the authenticated UID does not match.', {
+      targetUid,
+      authenticatedUid: auth.currentUser?.uid ?? null,
+    });
     return {};
   }
+  if (!canUseFirestore()) return {};
 
   try {
     const snap = await getDocs(
       collection(db, 'users', targetUid, 'mybudget_backup')
     );
     if (auth.currentUser?.uid !== targetUid) {
+      console.warn('[FirebaseSync] UID changed while fetching cloud data.', {
+        targetUid,
+        authenticatedUid: auth.currentUser?.uid ?? null,
+      });
       return {};
     }
     const data: Record<string, unknown> = {};
@@ -462,15 +507,35 @@ export async function fetchAllFirebaseData(
       const payload = item.data() as { key?: string; value?: unknown };
       if (payload.key && payload.value !== undefined && isSyncKey(payload.key)) {
         data[payload.key] = payload.value;
+      } else {
+        console.warn('[FirebaseSync] Skipped an unsupported or malformed cloud record.', {
+          uid: targetUid,
+          documentId: item.id,
+          key: payload.key ?? null,
+        });
       }
     }
 
+    console.info('[FirebaseSync] Fetched cloud records.', {
+      uid: targetUid,
+      path: `users/${targetUid}/mybudget_backup`,
+      count: Object.keys(data).length,
+    });
     return data;
   } catch (error) {
     if (isQuotaExhausted(error)) {
       tripQuotaBreaker();
+      console.error('[FirebaseSync] Cloud fetch stopped by Firestore quota.', {
+        uid: targetUid,
+        error,
+      });
       return {};
     }
+    console.error('[FirebaseSync] Cloud fetch failed.', {
+      uid: targetUid,
+      path: `users/${targetUid}/mybudget_backup`,
+      error,
+    });
     throw error;
   }
 }
@@ -479,9 +544,14 @@ export async function saveSnapshotToFirebase(
   targetUid: string,
   data: Record<string, unknown>
 ): Promise<number> {
-  if (auth.currentUser?.uid !== targetUid || !canUseFirestore()) {
+  if (auth.currentUser?.uid !== targetUid) {
+    console.warn('[FirebaseSync] Skipped cloud save because the authenticated UID does not match.', {
+      targetUid,
+      authenticatedUid: auth.currentUser?.uid ?? null,
+    });
     return 0;
   }
+  if (!canUseFirestore()) return 0;
 
   let count = 0;
   for (const [key, value] of Object.entries(data)) {
@@ -507,8 +577,12 @@ export async function saveSnapshotToFirebase(
     } catch (error) {
       if (isQuotaExhausted(error)) {
         tripQuotaBreaker();
-        break;
       }
+      console.error('[FirebaseSync] Cloud write failed.', {
+        uid: targetUid,
+        key,
+        error,
+      });
       throw error;
     }
   }
@@ -536,56 +610,293 @@ export async function saveLocalData(
   const parsed = parseStoredValue(serialized);
   const nowMs = Date.now();
 
-  await AsyncStorage.setItem(storageKey, serialized);
-
-  if (!isSyncKey(storageKey)) return;
+  if (!isSyncKey(storageKey)) {
+    await AsyncStorage.setItem(storageKey, serialized);
+    return;
+  }
 
   const uid = auth.currentUser?.uid;
-  if (!uid || auth.currentUser?.uid !== uid) return;
-  const ownerUid = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
-  if (ownerUid !== uid) return;
+  if (!uid) {
+    await AsyncStorage.setItem(storageKey, serialized);
+    return;
+  }
 
-  await setLocalUpdatedAt(uid, storageKey, nowMs);
-  await queuePendingChange(uid, storageKey, parsed, nowMs);
+  await enqueueAccountOperation(async () => {
+    if (auth.currentUser?.uid !== uid) {
+      console.warn('[FirebaseSync] Skipped local save because the authenticated UID changed.', {
+        uid,
+        authenticatedUid: auth.currentUser?.uid ?? null,
+        storageKey,
+      });
+      return;
+    }
 
-  if (auth.currentUser?.uid !== uid || !canUseFirestore()) return;
-  void syncLocalToFirebaseSafely(uid);
+    const ownerUid = await AsyncStorage.getItem(LOCAL_DATA_OWNER_KEY);
+    if (ownerUid !== uid) {
+      console.warn('[FirebaseSync] Skipped local save because storage ownership does not match.', {
+        uid,
+        ownerUid,
+        storageKey,
+      });
+      return;
+    }
+
+    await AsyncStorage.setItem(storageKey, serialized);
+    await setLocalUpdatedAt(uid, storageKey, nowMs);
+    await queuePendingChange(uid, storageKey, parsed, nowMs);
+
+    if (auth.currentUser?.uid === uid && canUseFirestore()) {
+      void syncLocalToFirebaseSafely(uid);
+    }
+  });
 }
 
 export async function pushAllLocalToFirebase(
   targetUid?: string
 ): Promise<number> {
   const uid = targetUid || auth.currentUser?.uid;
-  if (!uid || auth.currentUser?.uid !== uid || !canUseFirestore()) return 0;
-  const data = await collectLocalSyncData();
-  return saveSnapshotToFirebase(uid, data);
+  if (!uid) return 0;
+  if (auth.currentUser?.uid !== uid) {
+    console.warn('[FirebaseSync] Skipped full local upload because the authenticated UID does not match.', {
+      uid,
+      authenticatedUid: auth.currentUser?.uid ?? null,
+    });
+    return 0;
+  }
+  if (!canUseFirestore()) return 0;
+  let snapshot;
+  try {
+    snapshot = await getDocs(
+      collection(db, 'users', uid, 'mybudget_backup')
+    );
+  } catch (error) {
+    if (isQuotaExhausted(error)) {
+      tripQuotaBreaker();
+    }
+    console.error('[FirebaseSync] Failed to inspect cloud records before a full local upload.', {
+      uid,
+      path: `users/${uid}/mybudget_backup`,
+      error,
+    });
+    throw error;
+  }
+  if (auth.currentUser?.uid !== uid) {
+    console.warn('[FirebaseSync] Skipped full local upload after the authenticated UID changed.', {
+      uid,
+      authenticatedUid: auth.currentUser?.uid ?? null,
+    });
+    return 0;
+  }
+  if (snapshot.metadata.fromCache) {
+    console.warn('[FirebaseSync] Skipped full local upload because cloud records are not confirmed by the server.', {
+      uid,
+      path: `users/${uid}/mybudget_backup`,
+    });
+    return 0;
+  }
+  const records = snapshot.docs.map((document) => {
+    const payload = document.data() as Partial<FirebaseSyncRecord>;
+    return {
+      ...payload,
+      key: typeof payload.key === 'string' ? payload.key : '',
+      documentId: document.id,
+    } as FirebaseSyncRecord;
+  });
+  return queueLocalValuesMissingFromCloud(uid, records);
+}
+
+interface FirebaseSyncRecord {
+  key: string;
+  value: unknown;
+  updatedAt?: unknown;
+  updatedAtMs?: unknown;
+  documentId?: string;
+}
+
+function scheduleInitialSyncRetry(uid: string): void {
+  if (initialSyncRetryTimers.has(uid)) return;
+  initialSyncRetryTimers.set(
+    uid,
+    setTimeout(() => {
+      initialSyncRetryTimers.delete(uid);
+      if (auth.currentUser?.uid === uid) {
+        void startFirebaseSync(uid);
+      }
+    }, INITIAL_SYNC_RETRY_DELAY_MS)
+  );
+}
+
+function clearInitialSyncRetry(uid: string): void {
+  const timer = initialSyncRetryTimers.get(uid);
+  if (timer) clearTimeout(timer);
+  initialSyncRetryTimers.delete(uid);
+}
+
+async function restoreCloudRecords(
+  uid: string,
+  records: FirebaseSyncRecord[]
+): Promise<number> {
+  if (auth.currentUser?.uid !== uid || !canUseFirestore()) {
+    console.warn('[FirebaseSync] Skipped restore because the authenticated UID does not match.', {
+      uid,
+      authenticatedUid: auth.currentUser?.uid ?? null,
+    });
+    return 0;
+  }
+
+  const epoch = accountTransitionEpoch;
+  let restoredCount = 0;
+  const transition = enqueueAccountOperation(async () => {
+    if (epoch !== accountTransitionEpoch || auth.currentUser?.uid !== uid) {
+      console.warn('[FirebaseSync] Skipped restore after an account transition.', {
+        uid,
+        authenticatedUid: auth.currentUser?.uid ?? null,
+      });
+      return 0;
+    }
+
+    const validRecords = records.filter((record) => {
+      const valid =
+        isSyncKey(record.key) &&
+        record.value !== undefined &&
+        record.value !== null;
+      if (!valid) {
+        console.warn('[FirebaseSync] Skipped an unsupported or empty cloud record.', {
+          uid,
+          key: record.key,
+        });
+      }
+      return valid;
+    });
+    if (!validRecords.length) return 0;
+
+    const pending = await getPendingLocalChangesForUser(uid);
+    if (epoch !== accountTransitionEpoch || auth.currentUser?.uid !== uid) {
+      return 0;
+    }
+
+    const localPairs = await AsyncStorage.multiGet(
+      validRecords.map((record) => record.key)
+    );
+    const localValues = new Map(localPairs);
+    const storageEntries: [string, string][] = [];
+    const timestampEntries: [string, string][] = [];
+    const futureTimestampLimit = Date.now() + 5 * 60 * 1000;
+
+    for (const record of validRecords) {
+      const remoteTimestamp = toEpochMs(
+        record.updatedAtMs ?? record.updatedAt
+      );
+      const localTimestamp = await getLocalUpdatedAt(uid, record.key);
+      const localRaw = localValues.get(record.key) ?? null;
+      const serialized =
+        typeof record.value === 'string'
+          ? record.value
+          : JSON.stringify(record.value);
+
+      if (typeof serialized !== 'string') {
+        console.warn('[FirebaseSync] Skipped a cloud value that cannot be serialized.', {
+          uid,
+          key: record.key,
+        });
+        continue;
+      }
+
+      if (pending[record.key] !== undefined) {
+        console.info('[FirebaseSync] Kept a pending local change instead of restoring cloud data.', {
+          uid,
+          key: record.key,
+        });
+        continue;
+      }
+
+      const localTimestampIsPlausible =
+        localTimestamp <= futureTimestampLimit;
+      if (
+        localRaw !== null &&
+        localTimestampIsPlausible &&
+        localTimestamp > remoteTimestamp
+      ) {
+        console.info('[FirebaseSync] Preserved newer local data.', {
+          uid,
+          key: record.key,
+          localTimestamp,
+          remoteTimestamp,
+        });
+        continue;
+      }
+
+      if (localRaw !== serialized) {
+        storageEntries.push([record.key, serialized]);
+        restoredCount++;
+      }
+      timestampEntries.push([
+        localTimestampKey(uid, record.key),
+        String(remoteTimestamp),
+      ]);
+    }
+
+    if (epoch !== accountTransitionEpoch || auth.currentUser?.uid !== uid) {
+      console.warn('[FirebaseSync] Aborted restore because the authenticated UID changed.', {
+        uid,
+        authenticatedUid: auth.currentUser?.uid ?? null,
+      });
+      return 0;
+    }
+
+    try {
+      if (storageEntries.length) {
+        await AsyncStorage.multiSet(storageEntries);
+      }
+      if (timestampEntries.length) {
+        await AsyncStorage.multiSet(timestampEntries);
+      }
+    } catch (error) {
+      console.error('[FirebaseSync] Failed to persist restored cloud data.', {
+        uid,
+        restoredKeys: storageEntries.map(([key]) => key),
+        error,
+      });
+      throw error;
+    }
+
+    if (auth.currentUser?.uid === uid && restoredCount > 0) {
+      DeviceEventEmitter.emit(DATA_SYNCED_EVENT, {
+        uid,
+        count: restoredCount,
+      });
+    }
+    console.info('[FirebaseSync] Cloud restore reconciliation completed.', {
+      uid,
+      restoredCount,
+      skippedCount: validRecords.length - restoredCount,
+    });
+    return restoredCount;
+  });
+  return transition;
 }
 
 export async function restoreAllFromFirebase(
   targetUid?: string
 ): Promise<number> {
   const uid = targetUid || auth.currentUser?.uid;
-  if (!uid || auth.currentUser?.uid !== uid || !canUseFirestore()) return 0;
+  if (!uid) return 0;
+  if (auth.currentUser?.uid !== uid) {
+    console.warn('[FirebaseSync] Skipped full cloud restore because the authenticated UID does not match.', {
+      uid,
+      authenticatedUid: auth.currentUser?.uid ?? null,
+    });
+    return 0;
+  }
+  if (!canUseFirestore()) return 0;
 
   const cloudData = await fetchAllFirebaseData(uid);
-  if (auth.currentUser?.uid !== uid || !canUseFirestore()) return 0;
-  const pending = await getPendingLocalChangesForUser(uid);
-  if (auth.currentUser?.uid !== uid) return 0;
-  const entries: [string, string][] = [];
-
-  for (const [key, value] of Object.entries(cloudData)) {
-    if (pending[key] !== undefined || value === null) continue;
-    entries.push([
-      key,
-      typeof value === 'string' ? value : JSON.stringify(value),
-    ]);
-  }
-
-  if (entries.length) {
-    await AsyncStorage.multiSet(entries);
-    DeviceEventEmitter.emit(DATA_SYNCED_EVENT, { uid, count: entries.length });
-  }
-  return entries.length;
+  const records = Object.entries(cloudData).map(([key, value]) => ({
+    key,
+    value,
+    updatedAtMs: 0,
+  }));
+  return restoreCloudRecords(uid, records);
 }
 
 async function flushPendingChanges(uid: string): Promise<void> {
@@ -610,18 +921,39 @@ async function flushPendingChanges(uid: string): Promise<void> {
       continue;
     }
 
+    const queuedTimestamp = Number(entry.updatedAtMs);
+    const localTimestamp = await getLocalUpdatedAt(uid, entry.key);
     const tsMs =
-      entry.updatedAtMs || (await getLocalUpdatedAt(uid, entry.key)) || Date.now();
-    await setDoc(
-      doc(db, 'users', uid, 'mybudget_backup', toSafeDocId(entry.key)),
-      {
+      Number.isFinite(queuedTimestamp) && queuedTimestamp >= 0
+        ? queuedTimestamp
+        : localTimestamp || Date.now();
+    try {
+      if (auth.currentUser?.uid !== uid) {
+        console.warn('[FirebaseSync] Aborted a pending write after a UID change.', {
+          uid,
+          authenticatedUid: auth.currentUser?.uid ?? null,
+          key: entry.key,
+        });
+        return;
+      }
+      await setDoc(
+        doc(db, 'users', uid, 'mybudget_backup', toSafeDocId(entry.key)),
+        {
+          key: entry.key,
+          value: entry.value,
+          updatedAt: new Date(tsMs).toISOString(),
+          updatedAtMs: tsMs,
+        },
+        { merge: true }
+      );
+    } catch (error) {
+      console.error('[FirebaseSync] Pending cloud write failed; the queue entry was retained.', {
+        uid,
         key: entry.key,
-        value: entry.value,
-        updatedAt: new Date(tsMs).toISOString(),
-        updatedAtMs: tsMs,
-      },
-      { merge: true }
-    );
+        error,
+      });
+      throw error;
+    }
     await setLocalUpdatedAt(uid, entry.key, tsMs);
 
     if ((await AsyncStorage.getItem(queueKey)) === raw) {
@@ -634,7 +966,15 @@ export async function syncLocalToFirebaseSafely(
   targetUid?: string
 ): Promise<void> {
   const uid = targetUid || auth.currentUser?.uid;
-  if (!uid || auth.currentUser?.uid !== uid || !canUseFirestore()) return;
+  if (!uid) return;
+  if (auth.currentUser?.uid !== uid) {
+    console.warn('[FirebaseSync] Skipped pending sync because the authenticated UID does not match.', {
+      uid,
+      authenticatedUid: auth.currentUser?.uid ?? null,
+    });
+    return;
+  }
+  if (!canUseFirestore()) return;
 
   const previousSync = syncQueues.get(uid) || Promise.resolve();
   const currentSync = previousSync
@@ -647,8 +987,16 @@ export async function syncLocalToFirebaseSafely(
   } catch (error) {
     if (isQuotaExhausted(error)) {
       tripQuotaBreaker();
+      console.error('[FirebaseSync] Pending sync stopped by Firestore quota.', {
+        uid,
+        error,
+      });
       return;
     }
+    console.error('[FirebaseSync] Pending sync failed; a retry will be scheduled.', {
+      uid,
+      error,
+    });
     if (
       auth.currentUser?.uid === uid &&
       !retryTimers.has(uid) &&
@@ -679,17 +1027,94 @@ export function stopFirebaseSync(): void {
     clearTimeout(timer);
   }
   retryTimers.clear();
+  for (const timer of initialSyncRetryTimers.values()) {
+    clearTimeout(timer);
+  }
+  initialSyncRetryTimers.clear();
   activeSyncUid = null;
+  cloudInitializedUid = null;
 }
 
-export async function startFirebaseSync(uid: string): Promise<void> {
-  if (!uid || auth.currentUser?.uid !== uid) return;
+async function queueLocalValuesMissingFromCloud(
+  uid: string,
+  records: FirebaseSyncRecord[]
+): Promise<number> {
+  return enqueueAccountOperation(async () => {
+    if (auth.currentUser?.uid !== uid) {
+      console.warn('[FirebaseSync] Skipped local upload because the authenticated UID does not match.', {
+        uid,
+        authenticatedUid: auth.currentUser?.uid ?? null,
+      });
+      return 0;
+    }
+
+    const existingKeys = new Set(
+      records.map((record) => record.key).filter((key) => isSyncKey(key))
+    );
+    const existingDocumentIds = new Set(
+      records
+        .map((record) => record.documentId)
+        .filter((documentId): documentId is string => !!documentId)
+    );
+    const [localData, pending] = await Promise.all([
+      collectLocalSyncData(),
+      getPendingLocalChangesForUser(uid),
+    ]);
+    let queuedCount = 0;
+
+    for (const [key, value] of Object.entries(localData)) {
+      if (auth.currentUser?.uid !== uid) {
+        console.warn('[FirebaseSync] Aborted local upload after a UID change.', {
+          uid,
+          authenticatedUid: auth.currentUser?.uid ?? null,
+        });
+        return queuedCount;
+      }
+      if (existingKeys.has(key) || existingDocumentIds.has(toSafeDocId(key))) {
+        console.info('[FirebaseSync] Skipped local value because a cloud document already exists.', {
+          uid,
+          key,
+        });
+        continue;
+      }
+      if (pending[key] !== undefined) continue;
+      if (value === undefined || value === null || value === '') continue;
+
+      const localTimestamp = await getLocalUpdatedAt(uid, key);
+      const timestamp = localTimestamp || Date.now();
+      await queuePendingChange(uid, key, value, timestamp);
+      queuedCount++;
+      console.info('[FirebaseSync] Queued existing local data for a missing cloud record.', {
+        uid,
+        key,
+      });
+    }
+
+    if (queuedCount > 0) {
+      void syncLocalToFirebaseSafely(uid);
+    }
+    return queuedCount;
+  });
+}
+
+export async function startFirebaseSync(uid: string): Promise<boolean> {
+  if (!uid || auth.currentUser?.uid !== uid) {
+    console.warn('[FirebaseSync] Refused to start sync because the authenticated UID does not match.', {
+      uid,
+      authenticatedUid: auth.currentUser?.uid ?? null,
+    });
+    return false;
+  }
 
   resetQuotaBreaker();
 
-  if (activeSyncUid === uid && unsubscribeSnapshot) {
+  if (
+    activeSyncUid === uid &&
+    unsubscribeSnapshot &&
+    cloudInitializedUid === uid
+  ) {
     void syncLocalToFirebaseSafely(uid);
-    return;
+    return true;
   }
 
   stopFirebaseSync();
@@ -702,84 +1127,105 @@ export async function startFirebaseSync(uid: string): Promise<void> {
     canUseFirestore();
 
   let initialSyncComplete = false;
+  let initialFetchSucceeded = false;
+  const cloudPath = `users/${uid}/mybudget_backup`;
+  let initialReadTimedOut = false;
+  let readTimeout: ReturnType<typeof setTimeout> | null = null;
+  let didTimeOut = false;
 
   try {
-    const snap = await getDocs(
+    const snapshotPromise = getDocs(
       collection(db, 'users', uid, 'mybudget_backup')
-    );
-    if (!isValidSession()) return;
-
-    const existingKeys = new Set<string>();
-    const cloudEntriesToRestore: [string, string][] = [];
-    const pending = await getPendingLocalChangesForUser(uid);
-    if (!isValidSession()) return;
-
-    for (const d of snap.docs) {
-      const p = d.data() as {
-        key?: string;
-        value?: unknown;
-        updatedAt?: unknown;
-        updatedAtMs?: unknown;
-      };
-      if (!p.key || !isSyncKey(p.key)) continue;
-      existingKeys.add(p.key);
-      const remoteTs =
-        toEpochMs(p.updatedAtMs ?? p.updatedAt);
-      const localTs =
-        await getLocalUpdatedAt(uid, p.key);
-      if (
-        p.value !== undefined &&
-        p.value !== null &&
-        pending[p.key] === undefined &&
-        remoteTs > localTs
-      ) {
-        await setLocalUpdatedAt(uid, p.key, remoteTs);
-        cloudEntriesToRestore.push([
-          p.key,
-          typeof p.value === 'string' ? p.value : JSON.stringify(p.value),
-        ]);
+    ).catch((error) => {
+      if (didTimeOut) {
+        console.error('[FirebaseSync] Timed-out cloud read later failed.', {
+          uid,
+          path: cloudPath,
+          error,
+        });
       }
-    }
-
-    if (cloudEntriesToRestore.length) {
-      await AsyncStorage.multiSet(cloudEntriesToRestore);
-      if (!isValidSession()) return;
-      DeviceEventEmitter.emit(DATA_SYNCED_EVENT, {
-        uid,
-        count: cloudEntriesToRestore.length,
-      });
-    }
-
-    const localData = await collectLocalSyncData();
-    if (!isValidSession()) return;
-
-    for (const [key, value] of Object.entries(localData)) {
-      if (!isValidSession()) return;
-      if (!existingKeys.has(key) && value !== undefined && value !== null) {
-        const tsMs = (await getLocalUpdatedAt(uid, key)) || Date.now();
-        await setLocalUpdatedAt(uid, key, tsMs);
-        await setDoc(
-          doc(db, 'users', uid, 'mybudget_backup', toSafeDocId(key)),
-          {
-            key,
-            value,
-            updatedAt: new Date(tsMs).toISOString(),
-            updatedAtMs: tsMs,
-          },
-          { merge: true }
+      throw error;
+    });
+    const snap = await Promise.race([
+      snapshotPromise,
+      new Promise<null>((resolve) => {
+        readTimeout = setTimeout(
+          () => resolve(null),
+          INITIAL_CLOUD_READ_TIMEOUT_MS
         );
+      }),
+    ]);
+    if (readTimeout) clearTimeout(readTimeout);
+    if (!snap) {
+      didTimeOut = true;
+      initialReadTimedOut = true;
+      console.warn('[FirebaseSync] Initial cloud read timed out; the app can use local data while sync retries.', {
+        uid,
+        path: cloudPath,
+      });
+      scheduleInitialSyncRetry(uid);
+    } else {
+      if (!isValidSession()) {
+        console.warn('[FirebaseSync] Discarded fetched data after a UID or sync-session change.', {
+          uid,
+          authenticatedUid: auth.currentUser?.uid ?? null,
+        });
+        return false;
+      }
+
+      const records = snap.docs.map((document) => {
+        const payload = document.data() as Partial<FirebaseSyncRecord>;
+        return {
+          ...payload,
+          key: typeof payload.key === 'string' ? payload.key : '',
+          documentId: document.id,
+        } as FirebaseSyncRecord;
+      });
+      console.info('[FirebaseSync] Fetched initial cloud snapshot.', {
+        uid,
+        path: cloudPath,
+        documentCount: snap.size,
+        fromCache: snap.metadata.fromCache,
+      });
+
+      await restoreCloudRecords(uid, records);
+      if (!isValidSession()) return false;
+
+      if (!snap.metadata.fromCache) {
+        await queueLocalValuesMissingFromCloud(uid, records);
+        if (!isValidSession()) return false;
+        initialFetchSucceeded = true;
+        initialSyncComplete = true;
+        cloudInitializedUid = uid;
+        clearInitialSyncRetry(uid);
+      } else {
+        console.info('[FirebaseSync] Initial snapshot came from cache; waiting for server data before cloud initialization.', {
+          uid,
+          path: cloudPath,
+        });
+        scheduleInitialSyncRetry(uid);
       }
     }
-
-    initialSyncComplete = true;
   } catch (error) {
+    if (readTimeout) clearTimeout(readTimeout);
     if (isQuotaExhausted(error)) {
       tripQuotaBreaker();
-      return;
+      console.error('[FirebaseSync] Initial cloud restoration stopped by Firestore quota.', {
+        uid,
+        path: cloudPath,
+        error,
+      });
+      return false;
     }
+    console.error('[FirebaseSync] Initial cloud restoration failed; local data is being retained and server updates will be retried.', {
+      uid,
+      path: cloudPath,
+      error,
+    });
+    scheduleInitialSyncRetry(uid);
   }
 
-  if (!isValidSession()) return;
+  if (!isValidSession()) return false;
 
   unsubscribeSnapshot = onSnapshot(
     collection(db, 'users', uid, 'mybudget_backup'),
@@ -788,56 +1234,61 @@ export async function startFirebaseSync(uid: string): Promise<void> {
         return;
       }
 
-      const pending = await getPendingLocalChangesForUser(uid);
-      const entries: [string, string][] = [];
+      try {
+        const records = snapshot.docs
+          .filter((document) => {
+            if (document.metadata.hasPendingWrites) {
+              console.info('[FirebaseSync] Skipped a snapshot record with a pending local Firestore write.', {
+                uid,
+                documentId: document.id,
+              });
+              return false;
+            }
+            return true;
+          })
+          .map((document) => {
+            const payload = document.data() as Partial<FirebaseSyncRecord>;
+            return {
+              ...payload,
+              key: typeof payload.key === 'string' ? payload.key : '',
+              documentId: document.id,
+            } as FirebaseSyncRecord;
+          });
+        await restoreCloudRecords(uid, records);
+        if (!isValidSession()) return;
 
-      for (const document of snapshot.docs) {
-        if (document.metadata.hasPendingWrites) continue;
-        const payload = document.data() as {
-          key?: string;
-          value?: unknown;
-          updatedAt?: unknown;
-          updatedAtMs?: unknown;
-        };
-        if (
-          !payload.key ||
-          !isSyncKey(payload.key) ||
-          payload.value === undefined ||
-          payload.value === null ||
-          pending[payload.key] !== undefined
-        ) {
-          continue;
+        if (!initialSyncComplete) {
+          await queueLocalValuesMissingFromCloud(uid, records);
+          if (!isValidSession()) return;
+          initialSyncComplete = true;
+          cloudInitializedUid = uid;
+          clearInitialSyncRetry(uid);
+          console.info('[FirebaseSync] Cloud data initialization completed from the server listener.', {
+            uid,
+            path: cloudPath,
+          });
         }
-
-        const remoteTs = toEpochMs(payload.updatedAtMs ?? payload.updatedAt);
-        const localTs = await getLocalUpdatedAt(uid, payload.key);
-
-        if (!initialSyncComplete || remoteTs > localTs) {
-          await setLocalUpdatedAt(uid, payload.key, remoteTs || Date.now());
-          entries.push([
-            payload.key,
-            typeof payload.value === 'string'
-              ? payload.value
-              : JSON.stringify(payload.value),
-          ]);
-        }
-      }
-
-      if (!isValidSession()) return;
-      if (entries.length) {
-        await AsyncStorage.multiSet(entries);
-        DeviceEventEmitter.emit(DATA_SYNCED_EVENT, {
-          uid,
-          count: entries.length,
-        });
-      }
-      if (initialSyncComplete) {
         void syncLocalToFirebaseSafely(uid);
+      } catch (error) {
+        console.error('[FirebaseSync] Failed to apply a server snapshot.', {
+          uid,
+          path: cloudPath,
+          error,
+        });
+        scheduleInitialSyncRetry(uid);
       }
     },
     (error) => {
       if (isQuotaExhausted(error)) {
         tripQuotaBreaker();
+      }
+      console.error('[FirebaseSync] Cloud snapshot listener failed.', {
+        uid,
+        path: cloudPath,
+        error,
+      });
+      if (!isQuotaExhausted(error)) {
+        scheduleInitialSyncRetry(uid);
       }
     }
   );
@@ -848,4 +1299,5 @@ export async function startFirebaseSync(uid: string): Promise<void> {
     }
   };
   unsubscribeAppState = AppState.addEventListener('change', onAppStateChange);
+  return initialFetchSucceeded && !initialReadTimedOut;
 }

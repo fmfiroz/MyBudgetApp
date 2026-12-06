@@ -89,8 +89,10 @@ export default function RootLayout() {
         stopFirebaseSync();
         try {
           await activateSignedOutStorage();
-        } catch {
-          // Keep the previous snapshot intact and require auth initialization to continue.
+        } catch (error) {
+          console.error('[AppStartup] Failed to activate signed-out storage.', {
+            error,
+          });
         }
         if (active && epoch === authCallbackEpochRef.current) {
           setAuthInitialized(true);
@@ -144,12 +146,21 @@ export default function RootLayout() {
           startedSyncUidRef.current !== user.uid
         ) {
           startedSyncUidRef.current = user.uid;
-          void startFirebaseSync(user.uid);
+          const cloudReady = await startFirebaseSync(user.uid);
+          if (!cloudReady) {
+            console.warn('[AppStartup] Cloud restoration is not complete; continuing with the account-isolated local snapshot while sync retries.', {
+              uid: user.uid,
+            });
+          }
         }
-        if (active) {
+        if (active && epoch === authCallbackEpochRef.current) {
           setAuthInitialized(true);
         }
-      } catch {
+      } catch (error) {
+        console.error('[AppStartup] Failed to initialize authenticated storage.', {
+          uid: user.uid,
+          error,
+        });
         if (active) {
           startedSyncUidRef.current = null;
           stopFirebaseSync();
@@ -190,7 +201,7 @@ export default function RootLayout() {
       }
     } else if (isOnboardingScreen) {
       targetRoute = '/login';
-    } else if (currentRoute === '' && !isAuthScreen) {
+    } else if (!isAuthScreen) {
       targetRoute = '/login';
     }
 

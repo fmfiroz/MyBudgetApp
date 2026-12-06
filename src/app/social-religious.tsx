@@ -664,7 +664,7 @@ export default function SocialReligiousPage({
           const activeRel = parsed.religion || defaultRel || 'islam';
           if (!defaultRel && parsed.religion) {
             setSavedReligion(parsed.religion);
-            await AsyncStorage.setItem(globalReligionKey, parsed.religion);
+            await saveLocalData(globalReligionKey, parsed.religion);
           }
 
           const cols = buildCleanColumns(activeRel, parsed.columns || []);
@@ -732,7 +732,7 @@ export default function SocialReligiousPage({
 
   const handleSelectReligion = async (religion: ReligionType) => {
     try {
-      await AsyncStorage.setItem(globalReligionKey, religion);
+      await saveLocalData(globalReligionKey, religion);
       setSavedReligion(religion);
 
       if (sheetData) {

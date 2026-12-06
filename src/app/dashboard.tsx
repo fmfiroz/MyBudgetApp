@@ -1,6 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { GoogleSignin } from '@react-native-google-signin/google-signin';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -44,6 +43,24 @@ export interface DashboardModuleItem {
 export const LANGUAGE_STORAGE_KEY = '@mybudget_app_language_v1';
 export const LANGUAGE_CHANGED_EVENT = 'mybudget_language_changed_v1';
 const SESSION_STORAGE_KEY = '@mybudget_auth_session_v1';
+
+interface NativeGoogleSigninModule {
+  getCurrentUser: () => { user?: { photo?: string | null } } | null;
+  signOut: () => Promise<unknown>;
+}
+
+let NativeGoogleSignin: NativeGoogleSigninModule | null = null;
+
+if (Platform.OS !== 'web') {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const googleSignInPkg = require('@react-native-google-signin/google-signin');
+    NativeGoogleSignin =
+      googleSignInPkg.GoogleSignin as NativeGoogleSigninModule;
+  } catch (error) {
+    console.log('GoogleSignin native module unavailable:', error);
+  }
+}
 
 function getUserSessionKey(uid: string): string {
   return `${SESSION_STORAGE_KEY}_${uid}`;
@@ -273,9 +290,9 @@ export default function HomeScreen() {
       }
 
       // ২. Native GoogleSignin সেশন থেকে ছবি খোঁজা (যদি Firebase-এ না পাওয়া যায়)
-      if (!rawFound && Platform.OS !== 'web') {
+      if (!rawFound && Platform.OS !== 'web' && NativeGoogleSignin) {
         try {
-          const googleUser = GoogleSignin.getCurrentUser();
+          const googleUser = NativeGoogleSignin.getCurrentUser();
           if (googleUser?.user?.photo) {
             rawFound = googleUser.user.photo;
           }
@@ -449,9 +466,9 @@ export default function HomeScreen() {
       }
       await prepareForLogout(uid);
 
-      if (Platform.OS !== 'web') {
+      if (Platform.OS !== 'web' && NativeGoogleSignin) {
         try {
-          await GoogleSignin.signOut();
+          await NativeGoogleSignin.signOut();
         } catch {
           // নন-গুগল সেশনে এরর আসলে ইগনোর করা হবে
         }

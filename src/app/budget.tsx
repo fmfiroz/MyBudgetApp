@@ -15,7 +15,10 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { saveLocalData } from '../utils/firebaseSync';
+import {
+  recordFirebaseModuleLoad,
+  saveLocalData,
+} from '../utils/firebaseSync';
 import { getCombinedIncomeForMonth } from '../utils/incomeSyncHelper';
 import {
   getBudgetShopDebtLink,
@@ -86,6 +89,7 @@ interface MonthlyBudgetStorage {
 
 const BUDGET_MONTH_KEY_PREFIX = '@mybudget_budget_v3_';
 const BUDGET_ROWS_META_KEY = '@mybudget_budget_rows_meta_v4';
+const LEGACY_BUDGET_ROWS_META_KEY = '@mybudget_budget_rows_meta_v3';
 const SAVINGS_MONTH_KEY_PREFIX = '@mybudget_savings_monthly_v1_';
 const SHOPS_LIST_KEY = '@mybudget_debt_shops_v2';
 const VEHICLE_STORAGE_KEY = '@vehicle_logsheet_table_v7';
@@ -392,14 +396,20 @@ export default function BudgetScreen() {
   const fiscalLabel = formatFiscalYearLabel(fiscalStartYear);
 
   const loadFullYearBudget = useCallback(async (startYr: number) => {
+    let hasStoredData = false;
+    let storedMonthKeyCount = 0;
     try {
       const currentMonthName = getCurrentFiscalMonthName();
 
-      const [shopsRaw, metaRaw, vehicleData] = await Promise.all([
+      const [shopsRaw, currentMetaRaw, vehicleData] = await Promise.all([
         AsyncStorage.getItem(SHOPS_LIST_KEY),
         AsyncStorage.getItem(BUDGET_ROWS_META_KEY),
         getVehicleExpensesByYearMonth(),
       ]);
+      const metaRaw =
+        currentMetaRaw ??
+        (await AsyncStorage.getItem(LEGACY_BUDGET_ROWS_META_KEY));
+      hasStoredData = Boolean(metaRaw);
 
       const shopList: ShopProfile[] = shopsRaw
         ? (JSON.parse(shopsRaw) as ShopProfile[])
@@ -533,6 +543,7 @@ export default function BudgetScreen() {
         const parsedMonth: Partial<MonthlyBudgetStorage> = budgetRaw
           ? (JSON.parse(budgetRaw) as Partial<MonthlyBudgetStorage>)
           : {};
+        if (budgetRaw) storedMonthKeyCount++;
 
         const monthVehicleMap = vehicleData.byYearMonth[ym] || {};
 
@@ -603,18 +614,24 @@ export default function BudgetScreen() {
         isUserAdded:
           !r.isShopDebtRow && !r.isVehicleRow && r.id !== WELFARE_ROW_ID,
       }));
-      await saveLocalData(BUDGET_ROWS_META_KEY, metaPayload);
+      const serializedMeta = JSON.stringify(metaPayload);
+      if (currentMetaRaw !== serializedMeta) {
+        await saveLocalData(BUDGET_ROWS_META_KEY, metaPayload);
+      }
 
       setMonthNetSavings(netSavMap);
       setRows(baseRows);
+      recordFirebaseModuleLoad(
+        'budget',
+        hasStoredData || storedMonthKeyCount > 0 ? 'loaded' : 'empty',
+        hasStoredData || storedMonthKeyCount > 0,
+        storedMonthKeyCount
+      );
     } catch (e) {
+      recordFirebaseModuleLoad('budget', 'error', null, null);
       console.log('Failed to load budget sheet:', e);
     }
   }, []);
-
-  useEffect(() => {
-    void loadFullYearBudget(fiscalStartYear);
-  }, [fiscalStartYear, loadFullYearBudget]);
 
   useFocusEffect(
     useCallback(() => {

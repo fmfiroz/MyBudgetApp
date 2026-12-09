@@ -19,7 +19,10 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { saveLocalData } from '../utils/firebaseSync';
+import {
+  recordFirebaseModuleLoad,
+  saveLocalData,
+} from '../utils/firebaseSync';
 
 export const FISCAL_MONTHS = [
   'July',
@@ -804,6 +807,16 @@ export default function IncomeSheetScreen() {
           getIncomeStorageKey(fiscalStartYear)
         );
         const parsed = parseYearStore(saved);
+        const rowCount = parsed.sheets.reduce(
+          (total, sheet) => total + sheet.rows.length,
+          0
+        );
+        recordFirebaseModuleLoad(
+          'income',
+          rowCount > 0 ? 'loaded' : 'empty',
+          rowCount > 0,
+          rowCount
+        );
         if (
           params.sheetId &&
           parsed.sheets.some((s) => s.id === params.sheetId)
@@ -814,6 +827,7 @@ export default function IncomeSheetScreen() {
         }
         setTimeout(() => snapToGridIndex(getCurrentFiscalMonthIndex(), false), 60);
       } catch (e) {
+        recordFirebaseModuleLoad('income', 'error', null, null);
         console.log('Failed to load income year sheet:', e);
         setStore(EMPTY_YEAR_STORE);
       }

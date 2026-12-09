@@ -25,7 +25,11 @@ import {
   SocialReligiousSheetData,
   createInitialEntries,
 } from '../constants/socialReligiousConfig';
-import { saveLocalData } from '../utils/firebaseSync';
+import {
+  recordFirebaseDiagnosticStorageRemoval,
+  recordFirebaseModuleLoad,
+  saveLocalData,
+} from '../utils/firebaseSync';
 
 interface Props {
   selectedMonthKey?: string;
@@ -669,6 +673,12 @@ export default function SocialReligiousPage({
 
           const cols = buildCleanColumns(activeRel, parsed.columns || []);
           const entries = applyAutoReportCheck(parsed.entries || [], cols);
+          recordFirebaseModuleLoad(
+            'socialReligious',
+            entries.length > 0 ? 'loaded' : 'empty',
+            Boolean(localData),
+            entries.length
+          );
           setSheetData({
             ...parsed,
             religion: activeRel,
@@ -680,12 +690,15 @@ export default function SocialReligiousPage({
             activeMonthKey,
             defaultRel
           );
+          recordFirebaseModuleLoad('socialReligious', 'empty', false, 0);
           setSheetData(autoCreatedSheet);
           await saveLocalData(storageKey, autoCreatedSheet);
         } else {
+          recordFirebaseModuleLoad('socialReligious', 'empty', false, 0);
           setSheetData(null);
         }
       } catch (error) {
+        recordFirebaseModuleLoad('socialReligious', 'error', null, null);
         console.error('Error loading social-religious data:', error);
       } finally {
         if (!isMountedRef || isMountedRef.current) {
@@ -720,6 +733,7 @@ export default function SocialReligiousPage({
         setSheetData(updatedData);
         if (updatedData === null) {
           await AsyncStorage.removeItem(storageKey);
+          recordFirebaseDiagnosticStorageRemoval('socialReligious');
         } else {
           await saveLocalData(storageKey, updatedData);
         }

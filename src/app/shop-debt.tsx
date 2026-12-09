@@ -16,7 +16,10 @@ import {
     useWindowDimensions,
     View,
 } from 'react-native';
-import { saveLocalData } from '../utils/firebaseSync';
+import {
+    recordFirebaseModuleLoad,
+    saveLocalData,
+} from '../utils/firebaseSync';
 import {
     ALL_UNITS,
     DebtLedgerEntry,
@@ -190,12 +193,23 @@ export default function ShopDebtScreen() {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed)) {
             setShops(parsed);
+            recordFirebaseModuleLoad(
+              'shopDebt',
+              parsed.length > 0 ? 'loaded' : 'empty',
+              parsed.length > 0,
+              parsed.length
+            );
             if (parsed.length > 0) {
               setSelectedShopId(parsed[0].id);
             }
+          } else {
+            recordFirebaseModuleLoad('shopDebt', 'error', null, null);
           }
+        } else {
+          recordFirebaseModuleLoad('shopDebt', 'empty', false, 0);
         }
       } catch (e) {
+        recordFirebaseModuleLoad('shopDebt', 'error', null, null);
         console.log('Failed to load shops:', e);
       } finally {
         if (isMounted) setShopsLoaded(true);
@@ -334,20 +348,45 @@ export default function ShopDebtScreen() {
           );
           const totalDueCents = jerCents + currentDebtCents;
 
-          const computed: MonthlyDebtRecord = {
+          const computed = {
             yearMonth: currentYM,
             prevMonthCarryover: safeFromCents(prevCarryoverCents),
             paidAmount: safeFromCents(paidCents),
             entries: existingEntries,
             currentMonthDebt: safeFromCents(currentDebtCents),
             totalBalanceDue: safeFromCents(totalDueCents),
-            updatedAt: new Date().toISOString(),
           };
 
-          await saveLocalData(
-            getShopMonthStorageKey(shopId, currentYM),
-            computed
-          );
+          const entriesUnchanged =
+            Array.isArray(parsed.entries) &&
+            JSON.stringify(parsed.entries) === JSON.stringify(existingEntries);
+          const recordUnchanged =
+            raw !== null &&
+            parsed.yearMonth === computed.yearMonth &&
+            parsed.prevMonthCarryover !== undefined &&
+            parsed.paidAmount !== undefined &&
+            parsed.currentMonthDebt !== undefined &&
+            parsed.totalBalanceDue !== undefined &&
+            typeof parsed.updatedAt === 'string' &&
+            entriesUnchanged &&
+            safeToCents(parsed.prevMonthCarryover) ===
+              safeToCents(computed.prevMonthCarryover) &&
+            safeToCents(parsed.paidAmount) === safeToCents(computed.paidAmount) &&
+            safeToCents(parsed.currentMonthDebt) ===
+              safeToCents(computed.currentMonthDebt) &&
+            safeToCents(parsed.totalBalanceDue) ===
+              safeToCents(computed.totalBalanceDue);
+
+          if (!recordUnchanged) {
+            const updated: MonthlyDebtRecord = {
+              ...computed,
+              updatedAt: new Date().toISOString(),
+            };
+            await saveLocalData(
+              getShopMonthStorageKey(shopId, currentYM),
+              updated
+            );
+          }
 
           currentYM = getNextYearMonth(currentYM);
         }
@@ -367,6 +406,7 @@ export default function ShopDebtScreen() {
     async (shopId: string, startYM: string) => {
       if (!shopId) {
         setContinuousRecords([]);
+        recordFirebaseModuleLoad('shopDebt', 'empty', false, 0);
         return;
       }
       try {
@@ -374,6 +414,7 @@ export default function ShopDebtScreen() {
         const prevYM = getPrevYearMonth(startYM);
         await recalculateShopChainFromMonth(shopId, prevYM, 14);
 
+        let storedMonthKeyCount = 0;
         const [recordsList, catList, unitsList] = await Promise.all([
           Promise.all(
             months.map(async (ym) => {
@@ -381,6 +422,7 @@ export default function ShopDebtScreen() {
                 getShopMonthStorageKey(shopId, ym)
               );
               if (raw) {
+                storedMonthKeyCount++;
                 return JSON.parse(raw) as MonthlyDebtRecord;
               }
               return {
@@ -401,7 +443,14 @@ export default function ShopDebtScreen() {
         setContinuousRecords(recordsList);
         setCatalog(catList);
         setSortedUnits(unitsList);
+        recordFirebaseModuleLoad(
+          'shopDebt',
+          storedMonthKeyCount > 0 ? 'loaded' : 'empty',
+          storedMonthKeyCount > 0,
+          storedMonthKeyCount
+        );
       } catch (e) {
+        recordFirebaseModuleLoad('shopDebt', 'error', null, null);
         console.log('Failed to load shop debt stream:', e);
       }
     },

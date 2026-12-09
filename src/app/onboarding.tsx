@@ -21,22 +21,31 @@ export const ONBOARDING_COMPLETED_KEY = '@mybudget_onboarding_completed_v1';
 
 const slides = [
   {
-    icon: '💰',
-    title: 'Manage Your Money',
+    step: 'ধাপ ১ • আগে আয়',
+    icon: '💵',
+    circleBg: '#EFF6FF',
+    badgeColor: '#2563EB',
+    title: 'আগে আয়ের হিসাব রাখুন',
     description:
-      'সহজেই আপনার আয়, ব্যয় ও প্রতিদিনের আর্থিক লেনদেনের হিসাব সংরক্ষণ করুন।',
+      'মাসের শুরুতেই আপনার সব উৎস থেকে আসা মোট আয় লিপিবদ্ধ করে একটি স্বচ্ছ আর্থিক চিত্র তৈরি করুন।',
   },
   {
-    icon: '🎯',
-    title: 'Plan & Save',
+    step: 'ধাপ ২ • তারপর সঞ্চয়',
+    icon: '🏦',
+    circleBg: '#ECFDF5',
+    badgeColor: '#059669',
+    title: 'খরচের আগেই সঞ্চয় করুন',
     description:
-      'বাজেট তৈরি করুন, সঞ্চয়ের লক্ষ্য নির্ধারণ করুন এবং আর্থিক পরিকল্পনা করুন।',
+      'আয় হাতের নাগালে আসার সাথে সাথেই নির্দিষ্ট একটি অংশ ভবিষ্যতের সঞ্চয় ও জরুরি তহবিলের জন্য আলাদা করে রাখুন।',
   },
   {
+    step: 'ধাপ ৩ • তারপর খরচ',
     icon: '📊',
-    title: 'Track Everything',
+    circleBg: '#FFF7ED',
+    badgeColor: '#D97706',
+    title: 'বাকি টাকায় পরিকল্পিত খরচ',
     description:
-      'Shop Debt, Welfare, Social & Religious Activity এবং অন্যান্য হিসাব এক জায়গায় রাখুন।',
+      'সঞ্চয় সরিয়ে রাখার পর অবশিষ্ট টাকা দিয়ে দৈনন্দিন ব্যয়, Shop Debt, Welfare ও অন্যান্য হিসাব নিশ্চিন্তে পরিচালনা করুন।',
   },
 ];
 
@@ -137,8 +146,24 @@ export default function OnboardingScreen() {
       >
         {slides.map((slide, index) => (
           <View style={styles.slide} key={index}>
-            <View style={styles.illustration}>
+            <View
+              style={[
+                styles.illustration,
+                { backgroundColor: slide.circleBg },
+              ]}
+            >
               <Text style={styles.illustrationIcon}>{slide.icon}</Text>
+            </View>
+
+            <View
+              style={[
+                styles.stepBadge,
+                { backgroundColor: slide.circleBg },
+              ]}
+            >
+              <Text style={[styles.stepText, { color: slide.badgeColor }]}>
+                {slide.step}
+              </Text>
             </View>
 
             <Text style={styles.title}>{slide.title}</Text>
@@ -216,23 +241,33 @@ const styles = StyleSheet.create({
     paddingBottom: 30,
   },
   illustration: {
-    width: 230,
-    height: 230,
-    borderRadius: 115,
+    width: 220,
+    height: 220,
+    borderRadius: 110,
     backgroundColor: '#EFF6FF',
     justifyContent: 'center',
     alignItems: 'center',
-    marginBottom: 45,
+    marginBottom: 28,
   },
   illustrationIcon: {
-    fontSize: 100,
+    fontSize: 96,
+  },
+  stepBadge: {
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 20,
+    marginBottom: 14,
+  },
+  stepText: {
+    fontSize: 13,
+    fontWeight: '700',
   },
   title: {
-    fontSize: 27,
+    fontSize: 26,
     fontWeight: 'bold',
     color: '#111827',
     textAlign: 'center',
-    marginBottom: 16,
+    marginBottom: 14,
   },
   description: {
     fontSize: 16,

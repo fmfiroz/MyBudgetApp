@@ -15,7 +15,10 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { saveLocalData } from '../utils/firebaseSync';
+import {
+  recordFirebaseModuleLoad,
+  saveLocalData,
+} from '../utils/firebaseSync';
 import { getCombinedIncomeForMonth } from '../utils/incomeSyncHelper';
 
 export type SavingsCategoryType = 'Insurance' | 'DPS' | 'Loan EMI' | 'Others';
@@ -407,7 +410,15 @@ export default function SavingsScreen() {
           }
         });
 
-        const tasks: Promise<void>[] = [];
+        const monthlyUpdates: {
+          key: string;
+          payload: {
+            yearMonth: string;
+            totalSavings: number;
+            savingsOnly: number;
+            loanEmiTotal: number;
+          };
+        }[] = [];
 
         affectedFiscalYears.forEach((yr) => {
           for (let mIdx = 0; mIdx < FISCAL_MONTHS.length; mIdx++) {
@@ -429,19 +440,58 @@ export default function SavingsScreen() {
 
             const totalCombinedCents = savingsOnlyCents + loanEmiCents;
 
-            tasks.push(
-              saveLocalData(`${SAVINGS_MONTH_KEY_PREFIX}${ym}`, {
+            monthlyUpdates.push({
+              key: `${SAVINGS_MONTH_KEY_PREFIX}${ym}`,
+              payload: {
                 yearMonth: ym,
                 totalSavings: safeFromCents(totalCombinedCents),
                 savingsOnly: safeFromCents(savingsOnlyCents),
                 loanEmiTotal: safeFromCents(loanEmiCents),
-                updatedAt: new Date().toISOString(),
-              })
-            );
+              },
+            });
           }
         });
 
-        await Promise.all(tasks);
+        const existingPairs = monthlyUpdates.length
+          ? await AsyncStorage.multiGet(monthlyUpdates.map(({ key }) => key))
+          : [];
+        const existingByKey = new Map(existingPairs);
+        const changedUpdates = monthlyUpdates.filter(({ key, payload }) => {
+          const existingRaw = existingByKey.get(key);
+          if (!existingRaw) return true;
+
+          try {
+            const existing = JSON.parse(existingRaw) as {
+              yearMonth?: unknown;
+              totalSavings?: unknown;
+              savingsOnly?: unknown;
+              loanEmiTotal?: unknown;
+            };
+            return !(
+              existing.yearMonth === payload.yearMonth &&
+              existing.totalSavings !== undefined &&
+              existing.savingsOnly !== undefined &&
+              existing.loanEmiTotal !== undefined &&
+              safeToCents(existing.totalSavings) ===
+                safeToCents(payload.totalSavings) &&
+              safeToCents(existing.savingsOnly) ===
+                safeToCents(payload.savingsOnly) &&
+              safeToCents(existing.loanEmiTotal) ===
+                safeToCents(payload.loanEmiTotal)
+            );
+          } catch {
+            return true;
+          }
+        });
+
+        await Promise.all(
+          changedUpdates.map(({ key, payload }) =>
+            saveLocalData(key, {
+              ...payload,
+              updatedAt: new Date().toISOString(),
+            })
+          )
+        );
       } catch (e) {
         console.log('Failed to sync monthly savings to budget:', e);
       }
@@ -458,6 +508,12 @@ export default function SavingsScreen() {
           : [];
         const validPlans = Array.isArray(parsedPlans) ? parsedPlans : [];
         setPlans(validPlans);
+        recordFirebaseModuleLoad(
+          'savings',
+          validPlans.length > 0 ? 'loaded' : 'empty',
+          validPlans.length > 0,
+          validPlans.length
+        );
 
         const netMap: { [month: string]: number } = {};
         for (const month of FISCAL_MONTHS) {
@@ -472,6 +528,7 @@ export default function SavingsScreen() {
 
         await syncMonthlySavingsToBudget(startYr, validPlans);
       } catch (e) {
+        recordFirebaseModuleLoad('savings', 'error', null, null);
         console.log('Failed to load savings page:', e);
       }
     },

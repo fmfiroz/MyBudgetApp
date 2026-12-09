@@ -22,6 +22,8 @@ import { auth } from '../firebase';
 import {
   activateSignedOutStorage,
   activateUserStorage,
+  beginFirebaseRestoreDiagnostic,
+  recordFirebaseRestoreActivation,
   startFirebaseSync,
   stopFirebaseSync,
 } from '../utils/firebaseSync';
@@ -61,7 +63,65 @@ export default function RootLayout() {
 
   useEffect(() => {
     let active = true;
+    let syncRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let syncRetryUid: string | null = null;
+    let syncRetryAttemptedUid: string | null = null;
     void refreshOnboardingFlag(() => active);
+
+    const handleUnexpectedSyncStartFailure = (
+      uid: string,
+      error: unknown,
+      isRetry = false
+    ) => {
+      console.error('[AppStartup] Background Firebase sync failed.', {
+        uid,
+        error,
+      });
+      if (startedSyncUidRef.current === uid) {
+        startedSyncUidRef.current = null;
+      }
+
+      if (
+        isRetry ||
+        !active ||
+        auth.currentUser?.uid !== uid ||
+        syncRetryAttemptedUid === uid ||
+        syncRetryTimer !== null
+      ) {
+        return;
+      }
+
+      syncRetryAttemptedUid = uid;
+      syncRetryUid = uid;
+      syncRetryTimer = setTimeout(() => {
+        syncRetryTimer = null;
+        syncRetryUid = null;
+
+        if (
+          !active ||
+          auth.currentUser?.uid !== uid ||
+          startedSyncUidRef.current !== null
+        ) {
+          return;
+        }
+
+        startedSyncUidRef.current = uid;
+        void startFirebaseSync(uid)
+          .then((cloudReady) => {
+            if (syncRetryAttemptedUid === uid) {
+              syncRetryAttemptedUid = null;
+            }
+            if (!cloudReady) {
+              console.warn('[AppStartup] Cloud restoration is not complete; continuing with the account-isolated local snapshot while sync retries.', {
+                uid,
+              });
+            }
+          })
+          .catch((retryError) => {
+            handleUnexpectedSyncStartFailure(uid, retryError, true);
+          });
+      }, 5000);
+    };
 
     const onboardingSub = DeviceEventEmitter.addListener(
       ONBOARDING_UPDATED_EVENT,
@@ -84,6 +144,17 @@ export default function RootLayout() {
       const epoch = ++authCallbackEpochRef.current;
       setCurrentUser(user);
 
+      if (syncRetryUid !== user?.uid) {
+        if (syncRetryTimer !== null) {
+          clearTimeout(syncRetryTimer);
+          syncRetryTimer = null;
+        }
+        syncRetryUid = null;
+      }
+      if (syncRetryAttemptedUid !== user?.uid) {
+        syncRetryAttemptedUid = null;
+      }
+
       if (!user) {
         startedSyncUidRef.current = null;
         stopFirebaseSync();
@@ -100,8 +171,19 @@ export default function RootLayout() {
         return;
       }
 
+      beginFirebaseRestoreDiagnostic(user.uid);
       try {
-        await activateUserStorage(user.uid);
+        try {
+          await activateUserStorage(user.uid);
+        } catch (activationError) {
+          recordFirebaseRestoreActivation(
+            user.uid,
+            'failed',
+            activationError
+          );
+          throw activationError;
+        }
+        recordFirebaseRestoreActivation(user.uid, 'resolved');
         if (
           !active ||
           epoch !== authCallbackEpochRef.current ||
@@ -143,15 +225,24 @@ export default function RootLayout() {
         if (
           active &&
           auth.currentUser?.uid === user.uid &&
-          startedSyncUidRef.current !== user.uid
+          startedSyncUidRef.current !== user.uid &&
+          syncRetryTimer === null
         ) {
           startedSyncUidRef.current = user.uid;
-          const cloudReady = await startFirebaseSync(user.uid);
-          if (!cloudReady) {
-            console.warn('[AppStartup] Cloud restoration is not complete; continuing with the account-isolated local snapshot while sync retries.', {
-              uid: user.uid,
+          void startFirebaseSync(user.uid)
+            .then((cloudReady) => {
+              if (syncRetryAttemptedUid === user.uid) {
+                syncRetryAttemptedUid = null;
+              }
+              if (!cloudReady) {
+                console.warn('[AppStartup] Cloud restoration is not complete; continuing with the account-isolated local snapshot while sync retries.', {
+                  uid: user.uid,
+                });
+              }
+            })
+            .catch((error) => {
+              handleUnexpectedSyncStartFailure(user.uid, error);
             });
-          }
         }
         if (active && epoch === authCallbackEpochRef.current) {
           setAuthInitialized(true);
@@ -171,6 +262,11 @@ export default function RootLayout() {
 
     return () => {
       active = false;
+      if (syncRetryTimer !== null) {
+        clearTimeout(syncRetryTimer);
+        syncRetryTimer = null;
+      }
+      syncRetryUid = null;
       onboardingSub.remove();
       appStateSub.remove();
       unsubscribe();
